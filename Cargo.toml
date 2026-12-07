@@ -12,6 +12,9 @@ path = "src/main.rs"
 default = ["channel-prod"]
 channel-prod = []
 
+[build-dependencies]
+toml = "1.0"
+
 [profile.release]
 strip = "symbols"
 
