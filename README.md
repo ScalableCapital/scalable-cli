@@ -83,10 +83,13 @@ sc --help
 
 ### Build from source
 
+Public source builds select the production environment by default.
+
 Build the production-channel binary with a Rust toolchain:
 
 ```bash
-cargo build --locked --release --features channel-prod --bin sc
+cargo build --locked --release --bin sc
+cargo test --locked
 target/release/sc --version
 target/release/sc --help
 ```
