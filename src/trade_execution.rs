@@ -1,17 +1,32 @@
 use anyhow::{Context, Result, anyhow, bail};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::active_session::load_active_session;
+use crate::active_session::resolve_active_env;
+use crate::broker::trade::attempt::{
+    load_recent_submitted_attempt, mark_failed as mark_trade_attempt_failed,
+    mark_submit_in_flight as mark_trade_attempt_in_flight,
+    mark_submitted as mark_trade_attempt_submitted, start_or_reuse_attempt,
+};
+use crate::broker::trade::confirmation::{
+    ConfirmationFields, ConfirmationPhase1Input, TradeConfirmation, load_confirmation,
+    mark_confirmation_consumed, upsert_confirmation,
+};
+use crate::broker::trade::controls::TradeControlsPolicy;
+use crate::broker::trade::state::TradeStateLock;
+use crate::broker::trade::{self as sell_trade, SellQuantity};
 use crate::broker_shared::resolve_broker_ids;
 use crate::config::{AppConfig, TargetEnv};
-use crate::graphql::{LOCAL_READ_ONLY_ERROR_PREFIX, execute_graphql, execute_graphql_with_headers};
+use crate::graphql::{
+    LOCAL_READ_ONLY_ERROR_PREFIX, execute_graphql, execute_graphql_typed,
+    execute_graphql_with_headers,
+};
+use crate::identity::session_refresh::execute_with_refresh_retry;
 use crate::payload_fingerprint::checksum_for_payload;
-use crate::resolve_active_env;
 use crate::session::SessionManager;
-use crate::session_refresh::execute_with_refresh_retry;
 use crate::trade::{
     NumberOfShares, PlaceOrderFields, SecurityTick, SingleExAnteFields,
     TRADE_APPROPRIATENESS_WARNING_QUERY, TRADE_CANCEL_ORDER_MUTATION, TRADE_PLACE_ORDER_MUTATION,
@@ -25,16 +40,6 @@ use crate::trade::{
     trade_estimated_order_price, trade_place_order_variables, trade_security_tick_variables,
     trade_side_quote_price, trade_single_ex_ante_variables, trade_tradability_variables,
 };
-use crate::trade_attempt::{
-    load_recent_submitted_attempt, mark_failed as mark_trade_attempt_failed,
-    mark_submit_in_flight as mark_trade_attempt_in_flight,
-    mark_submitted as mark_trade_attempt_submitted, start_or_reuse_attempt,
-};
-use crate::trade_confirmation::{
-    ConfirmationFields, ConfirmationPhase1Input, TradeConfirmation, load_confirmation,
-    mark_confirmation_consumed, upsert_confirmation,
-};
-use crate::trade_controls::TradeControlsPolicy;
 use crate::trade_presentation::{
     PHASE1_COMPLIANCE_RULE_ID, PHASE1_PRESENTATION_FORMAT,
     build_phase1_command_template as build_phase1_command_template_from_module,
@@ -283,6 +288,7 @@ pub(crate) fn execute_broker_trade_cancel(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -292,6 +298,7 @@ pub(crate) fn execute_broker_trade_cancel(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -427,7 +434,8 @@ fn execute_trade_phase1(
         snapshot_payload: prepared.snapshot_payload.clone(),
         ex_ante_costs: prepared.ex_ante_costs.clone(),
     };
-    upsert_confirmation(confirmation, now).context("Failed to persist phase 1 confirmation")?;
+    upsert_confirmation(&TradeStateLock::acquire()?, confirmation, now)
+        .context("Failed to persist phase 1 confirmation")?;
 
     let phase1_command_template_json = build_phase1_command_template(&phase1_input, true);
     let requires_appropriateness_warning_acknowledgement =
@@ -505,6 +513,7 @@ fn execute_trade_phase2(
     config: &AppConfig,
     session_manager: &mut SessionManager,
 ) -> Result<Value> {
+    let trade_state = TradeStateLock::acquire()?;
     let now = current_epoch_seconds();
 
     let stored = load_confirmation(&phase2.confirmation_id)?.ok_or_else(|| {
@@ -553,14 +562,19 @@ fn execute_trade_phase2(
     trade_controls.check_estimated_order_volume(prepared.estimated_order_volume)?;
 
     let order_submission = submit_order(
+        &trade_state,
         &prepared,
         &stored.confirmation_id,
         stored.expires_at_epoch,
         config,
         session_manager,
     )?;
-    mark_confirmation_consumed(&phase2.confirmation_id, current_epoch_seconds())
-        .context("Failed to mark confirmation token as consumed")?;
+    mark_confirmation_consumed(
+        &trade_state,
+        &phase2.confirmation_id,
+        current_epoch_seconds(),
+    )
+    .context("Failed to mark confirmation token as consumed")?;
 
     Ok(json!({
         "account_id": prepared.account_id,
@@ -1095,20 +1109,22 @@ fn prepare_trade(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         None,
     )?;
 
     let tradability_variables =
         trade_tradability_variables(&ids.account_id, &ids.portfolio_id, &intent.isin)?;
-    let tradability_response = execute_with_refresh_retry(
+    let tradability_raw: Box<RawValue> = execute_with_refresh_retry(
         session_manager,
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
-            execute_graphql(
+            execute_graphql_typed(
                 &env_cfg.graphql_url,
                 token,
                 TRADE_TRADABILITY_QUERY,
@@ -1119,7 +1135,8 @@ fn prepare_trade(
             )
         },
     )?;
-    let tradability_gate = parse_tradability_gate(
+    let tradability_response: Value = serde_json::from_str(tradability_raw.get())?;
+    let mut tradability_gate = parse_tradability_gate(
         &tradability_response,
         intent.side,
         intent.venue_override.as_deref(),
@@ -1136,6 +1153,23 @@ fn prepare_trade(
             tradability_gate.selected_venue_status,
             reason
         );
+    }
+
+    if intent.side == TradeSide::Sell {
+        tradability_gate.selected_venue_sellable = Some(sell_trade::selected_sellable(
+            &tradability_raw,
+            &tradability_gate.selected_venue,
+        )?);
+        resolve_sell_trade_shares(
+            intent
+                .shares
+                .context("Trade input invalid: missing sell shares")?
+                .as_f64(),
+            intent.shares_str.as_deref(),
+            &tradability_gate.selected_venue,
+            tradability_gate.selected_venue_sellable.as_ref(),
+            tradability_gate.partial_fractional_enabled,
+        )?;
     }
 
     if intent.trailing_stop.is_some()
@@ -1184,6 +1218,7 @@ fn prepare_trade(
                 env,
                 &env_cfg,
                 &mut session,
+                access_context,
                 dpop_options,
                 |token| {
                     execute_graphql(
@@ -1226,6 +1261,7 @@ fn prepare_trade(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -1276,11 +1312,16 @@ fn prepare_trade(
         venue: &tradability_gate.selected_venue,
         is_whole_position_sold: calculation.is_whole_position_sold,
     })?;
+    let ex_ante_variables = sell_trade::cost_variables(
+        ex_ante_variables,
+        (intent.side == TradeSide::Sell).then_some(calculation.number_of_shares_str.as_str()),
+    )?;
     let ex_ante_response = execute_with_refresh_retry(
         session_manager,
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -1491,7 +1532,8 @@ fn calculate_trade_quantities(
                 shares,
                 intent.shares_str.as_deref(),
                 &tradability_gate.selected_venue,
-                tradability_gate.selected_venue_sellable,
+                tradability_gate.selected_venue_sellable.as_ref(),
+                tradability_gate.partial_fractional_enabled,
             )?
         }
     };
@@ -1534,6 +1576,7 @@ fn place_order_headers(idempotency_key: &str) -> [(&'static str, &str); 2] {
 }
 
 fn submit_order(
+    trade_state: &TradeStateLock,
     prepared: &PreparedTrade,
     confirmation_id: &str,
     confirmation_expires_at_epoch: i64,
@@ -1578,9 +1621,10 @@ fn submit_order(
         }));
     }
 
-    let attempt = start_or_reuse_attempt(prepared.env, &intent_hash, now_epoch)?;
+    let attempt = start_or_reuse_attempt(trade_state, prepared.env, &intent_hash, now_epoch)?;
 
     mark_trade_attempt_in_flight(
+        trade_state,
         prepared.env,
         &attempt.idempotency_key,
         current_epoch_seconds(),
@@ -1602,12 +1646,17 @@ fn submit_order(
         displayed_fill_probability: None,
         trailing_stop: prepared.intent.trailing_stop.as_ref(),
     })?;
+    let place_order_variables = sell_trade::order_variables(
+        place_order_variables,
+        (prepared.intent.side == TradeSide::Sell).then_some(prepared.number_of_shares_str.as_str()),
+    )?;
 
     let submit_response = execute_with_refresh_retry(
         session_manager,
         prepared.env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql_with_headers(
@@ -1627,6 +1676,7 @@ fn submit_order(
         Ok(response) => {
             let order = parse_place_order_result(&response)?;
             mark_trade_attempt_submitted(
+                trade_state,
                 prepared.env,
                 &attempt.idempotency_key,
                 &order.order_id,
@@ -1644,6 +1694,7 @@ fn submit_order(
         Err(err) => {
             let error_message = err.to_string();
             let _ = mark_trade_attempt_failed(
+                trade_state,
                 prepared.env,
                 &attempt.idempotency_key,
                 &error_message,
@@ -1751,23 +1802,18 @@ fn resolve_sell_trade_shares(
     requested_shares: f64,
     requested_shares_str: Option<&str>,
     selected_venue: &str,
-    selected_venue_sellable: Option<f64>,
+    selected_venue_sellable: Option<&SellQuantity>,
+    partial_fractional_enabled: Option<bool>,
 ) -> Result<(NumberOfShares, String, bool)> {
-    let sellable = selected_venue_sellable.ok_or_else(|| {
-        anyhow!(
-            "Trade response invalid: missing sellable quantity for selected venue '{}'",
-            selected_venue
-        )
-    })?;
-    if requested_shares > sellable + decimal_tolerance(sellable) {
-        bail!(
-            "Trade input invalid: shares {} exceed sellable quantity {} on venue '{}'",
-            requested_shares_str.unwrap_or(VALUE_NA),
-            canonical_decimal_from_f64(sellable),
-            selected_venue
-        );
-    }
-    let whole = decimal_equal(requested_shares, sellable);
+    let requested = requested_shares_str
+        .map(ToString::to_string)
+        .unwrap_or_else(|| requested_shares.to_string());
+    let whole = sell_trade::resolve_sell_quantity(
+        &requested,
+        selected_venue,
+        selected_venue_sellable,
+        partial_fractional_enabled,
+    )?;
     Ok((
         NumberOfShares::Decimal(requested_shares),
         requested_shares_str
@@ -1775,15 +1821,6 @@ fn resolve_sell_trade_shares(
             .unwrap_or_else(|| canonical_decimal_from_f64(requested_shares)),
         whole,
     ))
-}
-
-fn decimal_tolerance(reference: f64) -> f64 {
-    let scale = reference.abs().max(1.0);
-    scale * 1e-8
-}
-
-fn decimal_equal(left: f64, right: f64) -> bool {
-    (left - right).abs() <= decimal_tolerance(left.max(right))
 }
 
 fn validate_order_price_flags(
@@ -2355,7 +2392,6 @@ mod tests {
         Session {
             access_token: "test-token".to_string(),
             refresh_token: None,
-            id_token: None,
             expires_at: Some(9_999_999_999),
             person_id: "person-1".to_string(),
             source: LoginSource::DeviceCode,
@@ -2395,14 +2431,14 @@ mod tests {
     }
 
     fn ensure_runtime_dpop_key(config: &AppConfig) {
-        crate::dpop::DpopKeyMaterial::load_or_create_for_options(
+        crate::platform::dpop::DpopKeyMaterial::load_or_create_for_options(
             &crate::channel::current_dpop_runtime_options(config),
         )
         .expect("create runtime dpop key");
     }
 
     fn current_runtime_dpop_thumbprint() -> String {
-        crate::dpop::DpopKeyMaterial::load_existing_for_options(
+        crate::platform::dpop::DpopKeyMaterial::load_existing_for_options(
             &crate::channel::current_dpop_runtime_options(&sample_config()),
         )
         .expect("load runtime dpop key")
@@ -2616,7 +2652,7 @@ mod tests {
                     "data": {
                         "account": {
                             "id": "person-1",
-                            "brokerPortfolios": [{"id": "portfolio-1"}]
+                            "brokerPortfolios": [{"id": "portfolio-1", "configuration": "SINGLE"}]
                         }
                     }
                 })
@@ -2744,7 +2780,7 @@ mod tests {
                 .save_active(&sample_stored_session(crate::channel::current_env()))
                 .unwrap();
             let resolve = mock_trade_read(&mut server, "ResolveBrokerIds", json!({"id": "person-1"}),
-                json!({"data": {"account": {"id": "person-1", "brokerPortfolios": [{"id": "portfolio-1"}]}}}).to_string());
+                json!({"data": {"account": {"id": "person-1", "brokerPortfolios": [{"id": "portfolio-1", "configuration": "SINGLE"}]}}}).to_string());
             let tradability = mock_trade_read(
                 &mut server,
                 "getTradingTradability",
@@ -2850,7 +2886,7 @@ mod tests {
                     "data": {
                         "account": {
                             "id": "person-1",
-                            "brokerPortfolios": [{"id": "portfolio-1"}]
+                            "brokerPortfolios": [{"id": "portfolio-1", "configuration": "SINGLE"}]
                         }
                     }
                 })
@@ -3085,6 +3121,421 @@ mod tests {
             .create()
     }
 
+    #[cfg(any(unix, windows))]
+    fn assert_overlapping_confirmations(unknown_first_outcome: bool) {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut server = Server::new();
+        let _channel_guard = TestChannelGuard::for_server(&server);
+        let _cfg_guard = EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().into());
+        let config = sample_config();
+        ensure_runtime_dpop_key(&config);
+        let mut manager = SessionManager::new(&config).unwrap();
+        manager
+            .save_active(&sample_stored_session(crate::channel::current_env()))
+            .unwrap();
+        let reads = if unknown_first_outcome { 3 } else { 2 };
+        let read_mocks: Vec<_> = [
+            (
+                "ResolveBrokerIds",
+                json!({"data":{"account":{"id":"person-1","brokerPortfolios":[{"id":"portfolio-1", "configuration": "SINGLE"}]}}}).to_string(),
+            ),
+            ("getTradingTradability", trade_preparation_tradability_response("MUNC")),
+            ("getSecurityTick", trade_preparation_tick_response(100.0)),
+            ("getSingleTradeExAnteCost", trade_preparation_ex_ante_response()),
+        ].into_iter().map(|(operation, response)| {
+            server.mock("POST", "/")
+                .match_body(Matcher::PartialJson(json!({"operation_name": operation})))
+                .with_header("content-type", "application/json")
+                .with_body(response).expect(reads).create()
+        }).collect();
+        let preview = execute_test_trade_command(
+            "sc broker trade buy --isin DE0007100000 --shares 2 --venue gettex --json",
+            &config,
+            &mut manager,
+        )
+        .unwrap();
+        let command = preview["confirmation"]["phase_2_command_template_json"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let confirmation_id = preview["confirmation"]["id"].as_str().unwrap();
+        let response = json!({"data":{"placeOrder":{"brokerPortfolio":{"id":"portfolio-1"},"orderData":{"orderId":"order-1","isMarketable":true}}}}).to_string();
+        let first_response = if unknown_first_outcome {
+            "{".into()
+        } else {
+            response.clone()
+        };
+        let (submitted_tx, submitted_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let first_order = server
+            .mock("POST", "/")
+            .match_body(Matcher::PartialJson(json!({"operation_name":"placeOrder"})))
+            .with_header("content-type", "application/json")
+            .with_chunked_body(move |writer| {
+                submitted_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+                writer.write_all(first_response.as_bytes())
+            })
+            .expect(1)
+            .create();
+        let run = |command: String| {
+            std::thread::spawn(move || {
+                let config = sample_config();
+                let mut manager = SessionManager::new(&config).unwrap();
+                execute_test_trade_command(&command, &config, &mut manager)
+            })
+        };
+        let first = run(command.clone());
+        submitted_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let key = crate::broker::trade::attempt::load_attempt(crate::channel::current_env())
+            .unwrap()
+            .unwrap()
+            .idempotency_key;
+        let retry_order = server
+            .mock("POST", "/")
+            .match_body(Matcher::PartialJson(json!({"operation_name":"placeOrder"})))
+            .match_header("X-SC-Idempotency-Id", key.as_str())
+            .with_header("content-type", "application/json")
+            .with_body(response)
+            .expect(usize::from(unknown_first_outcome))
+            .create();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let config = sample_config();
+            let mut manager = SessionManager::new(&config).unwrap();
+            started_tx.send(()).unwrap();
+            let result = execute_test_trade_command(&command, &config, &mut manager);
+            done_tx.send(()).unwrap();
+            result
+        });
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let completed_early = done_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+        release_tx.send(()).unwrap();
+        let first_result = first.join().unwrap();
+        let second_result = second.join().unwrap();
+        assert!(
+            !completed_early,
+            "second confirmation must wait for the active submission"
+        );
+        if unknown_first_outcome {
+            assert!(
+                first_result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("ORDER_SUBMISSION_FAILED")
+            );
+            let result = second_result.unwrap();
+            assert_eq!(result["result"]["order_submission"]["idempotency_key"], key);
+            assert_eq!(
+                result["result"]["order_submission"]["idempotency_reused"],
+                true
+            );
+        } else {
+            assert_eq!(
+                first_result.unwrap()["result"]["order_submission"]["order_id"],
+                "order-1"
+            );
+            assert!(
+                second_result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("CONFIRMATION_ALREADY_USED")
+            );
+        }
+        assert!(
+            load_confirmation(confirmation_id)
+                .unwrap()
+                .unwrap()
+                .consumed_at_epoch
+                .is_some()
+        );
+        for mock in read_mocks {
+            mock.assert();
+        }
+        first_order.assert();
+        retry_order.assert();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn overlapping_confirmations_submit_once() {
+        assert_overlapping_confirmations(false);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn overlapping_confirmations_reuse_the_key_after_an_unknown_outcome() {
+        assert_overlapping_confirmations(true);
+    }
+
+    #[test]
+    fn unsupported_fractional_sell_stops_before_quote_or_confirmation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut server = Server::new();
+        let _channel_guard = TestChannelGuard::for_server(&server);
+        let _cfg_guard = EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().to_string());
+        let config = sample_config();
+        ensure_runtime_dpop_key(&config);
+        let mut manager = SessionManager::new(&config).unwrap();
+        manager
+            .save_active(&sample_stored_session(crate::channel::current_env()))
+            .unwrap();
+        let resolve = mock_trade_read(
+            &mut server,
+            "ResolveBrokerIds",
+            json!({"id": "person-1"}),
+            json!({"data":{"account":{"id":"person-1","brokerPortfolios":[{"id":"portfolio-1", "configuration": "SINGLE"}]}}})
+                .to_string(),
+        );
+        let mut response: Value =
+            serde_json::from_str(&trade_preparation_tradability_response("MUNC")).unwrap();
+        response["data"]["account"]["brokerPortfolio"]["featureFlags"]["fractionalOrderQuantity"] =
+            json!(false);
+        let tradability = mock_trade_read(
+            &mut server,
+            "getTradingTradability",
+            json!({"portfolioId":"portfolio-1"}),
+            response.to_string(),
+        );
+        let quote = server
+            .mock("POST", "/")
+            .match_body(Matcher::Regex("getSecurityTick".into()))
+            .expect(0)
+            .create();
+        let order = server
+            .mock("POST", "/")
+            .match_body(Matcher::Regex("mutation placeOrder".into()))
+            .expect(0)
+            .create();
+        let error = execute_test_trade_command(
+            "sc broker trade sell --isin US0000000001 --shares 1.5 --json",
+            &config,
+            &mut manager,
+        )
+        .unwrap_err();
+        let classified = crate::machine::classify_error(&error);
+        assert_eq!(
+            classified.code, "trade_fractional_sell_unsupported",
+            "{error:#}"
+        );
+        assert_eq!(classified.exit_code, 10);
+        assert!(!tmp.path().join("trade_confirmation.json").exists());
+        assert!(!tmp.path().join("trade_attempt.json").exists());
+        resolve.assert();
+        tradability.assert();
+        quote.assert();
+        order.assert();
+    }
+
+    fn fractional_sell_response(venue: &str, sellable: &str, flag: Option<Value>) -> String {
+        let mut response: Value =
+            serde_json::from_str(&trade_preparation_tradability_response(venue)).unwrap();
+        let portfolio = &mut response["data"]["account"]["brokerPortfolio"];
+        portfolio["security"]["id"] = json!("US0000000001");
+        if let Some(flag) = flag {
+            portfolio["featureFlags"]["fractionalOrderQuantity"] = flag;
+        }
+        for entry in portfolio["security"]["inventory"]["position"]["sellableByVenue"]
+            .as_array_mut()
+            .unwrap()
+        {
+            entry["sellable"] = json!("EXACT_SELLABLE");
+        }
+        response.to_string().replace("\"EXACT_SELLABLE\"", sellable)
+    }
+
+    fn assert_fractional_sell_flow(
+        venue: &str,
+        shares: &str,
+        sellable: &str,
+        flag: Option<Value>,
+        drift: Option<(&str, Option<Value>)>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut server = Server::new();
+        let _channel_guard = TestChannelGuard::for_server(&server);
+        let _cfg_guard = EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().to_string());
+        let config = sample_config();
+        ensure_runtime_dpop_key(&config);
+        let mut manager = SessionManager::new(&config).unwrap();
+        manager
+            .save_active(&sample_stored_session(crate::channel::current_env()))
+            .unwrap();
+        let resolve = server.mock("POST", "/").match_body(Matcher::Regex("ResolveBrokerIds".into()))
+            .with_status(200).with_header("content-type", "application/json")
+            .with_body(json!({"data":{"account":{"id":"person-1","brokerPortfolios":[{"id":"portfolio-1", "configuration": "SINGLE"}]}}}).to_string())
+            .expect(2).create();
+        let first = mock_trade_read(
+            &mut server,
+            "getTradingTradability",
+            json!({"portfolioId":"portfolio-1"}),
+            fractional_sell_response(venue, sellable, flag.clone()),
+        );
+        let mut tick: Value =
+            serde_json::from_str(&trade_preparation_tick_response(100.0)).unwrap();
+        tick["data"]["account"]["brokerPortfolio"]["security"]["quoteTick"]["venue"] =
+            json!(if venue == "SEIX" { "SEIX" } else { "MUNC" });
+        tick["data"]["account"]["brokerPortfolio"]["security"]["id"] = json!("US0000000001");
+        tick["data"]["account"]["brokerPortfolio"]["security"]["isin"] = json!("US0000000001");
+        let quote = server
+            .mock("POST", "/")
+            .match_body(Matcher::Regex("getSecurityTick".into()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(tick.to_string())
+            .expect(if drift.is_some() { 1 } else { 2 })
+            .create();
+        let canonical = SellQuantity::parse(shares).unwrap().to_string();
+        let quantity_pattern = format!("\"numberOfShares\":{}[,}}]", canonical.replace('.', "\\."));
+        let costs = server
+            .mock("POST", "/")
+            .match_body(Matcher::AllOf(vec![
+                Matcher::Regex("getSingleTradeExAnteCost".into()),
+                Matcher::Regex(quantity_pattern.clone()),
+            ]))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(trade_preparation_ex_ante_response())
+            .expect(if drift.is_some() { 1 } else { 2 })
+            .create();
+        let order = server.mock("POST", "/").match_body(Matcher::AllOf(vec![Matcher::Regex("mutation placeOrder".into()), Matcher::Regex(quantity_pattern)]))
+            .with_status(200).with_header("content-type", "application/json")
+            .with_body(json!({"data":{"placeOrder":{"brokerPortfolio":{"id":"portfolio-1"},"orderData":{"orderId":"sell-order","isMarketable":true}}}}).to_string())
+            .expect(usize::from(drift.is_none())).create();
+        let preview = execute_test_trade_command(
+            &format!(
+                "sc broker trade sell --isin US0000000001 --shares {shares} --venue {venue} --json"
+            ),
+            &config,
+            &mut manager,
+        )
+        .unwrap();
+        assert_eq!(
+            preview["result"]["calculation"]["shares"],
+            normalize_decimal_str(shares)
+        );
+        assert_eq!(
+            preview["result"]["calculation"]["is_whole_position_sold"],
+            SellQuantity::parse(shares).unwrap() == SellQuantity::parse(sellable).unwrap()
+        );
+        first.assert();
+        first.remove();
+        let confirmation_id = preview["confirmation"]["id"].as_str().unwrap();
+        let (fresh_sellable, fresh_flag) = drift.clone().unwrap_or((sellable, flag));
+        let fresh = mock_trade_read(
+            &mut server,
+            "getTradingTradability",
+            json!({"portfolioId":"portfolio-1"}),
+            fractional_sell_response(venue, fresh_sellable, fresh_flag),
+        );
+        let attempt_file = tmp.path().join("trade_attempt.json");
+        let existing_attempt = if drift.is_some() {
+            let attempt = start_or_reuse_attempt(
+                &TradeStateLock::acquire().unwrap(),
+                crate::channel::current_env(),
+                "existing-uncertain-attempt",
+                current_epoch_seconds(),
+            )
+            .unwrap();
+            mark_trade_attempt_in_flight(
+                &TradeStateLock::acquire().unwrap(),
+                crate::channel::current_env(),
+                &attempt.idempotency_key,
+                current_epoch_seconds(),
+            )
+            .unwrap();
+            Some(std::fs::read(&attempt_file).unwrap())
+        } else {
+            None
+        };
+        let result = execute_test_trade_command(
+            preview["confirmation"]["phase_2_command_template_json"]
+                .as_str()
+                .unwrap(),
+            &config,
+            &mut manager,
+        );
+        if let Some(bytes) = existing_attempt {
+            let error = result.unwrap_err();
+            assert_eq!(
+                crate::machine::classify_error(&error).code,
+                "trade_fractional_sell_unsupported",
+                "{error:#}"
+            );
+            assert!(
+                load_confirmation(confirmation_id)
+                    .unwrap()
+                    .unwrap()
+                    .consumed_at_epoch
+                    .is_none()
+            );
+            assert_eq!(std::fs::read(attempt_file).unwrap(), bytes);
+        } else {
+            assert_eq!(
+                result.unwrap()["result"]["order_submission"]["order_id"],
+                "sell-order"
+            );
+            assert!(
+                load_confirmation(confirmation_id)
+                    .unwrap()
+                    .unwrap()
+                    .consumed_at_epoch
+                    .is_some()
+            );
+        }
+        resolve.assert();
+        fresh.assert();
+        quote.assert();
+        costs.assert();
+        order.assert();
+    }
+
+    #[test]
+    fn fractional_sell_preserves_liquidation_unknown_policy_and_exact_wire_quantities() {
+        for venue in ["MUNC", "SEIX", "XETR"] {
+            for (shares, sellable, flag) in [
+                ("2.500", "2.5", Some(json!(false))),
+                ("2", "2.5", Some(json!(false))),
+                ("1.5", "2.5", None),
+                ("1.5", "2.5", Some(json!("false"))),
+                (
+                    "1.00000000000000001",
+                    "2.50000000000000001",
+                    Some(json!(true)),
+                ),
+            ] {
+                assert_fractional_sell_flow(venue, shares, sellable, flag, None);
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_sell_confirmation_rechecks_capability_and_inventory_without_mutating_state() {
+        assert_fractional_sell_flow(
+            "SEIX",
+            "1.5",
+            "2.5",
+            Some(json!(true)),
+            Some(("2.5", Some(json!(false)))),
+        );
+        assert_fractional_sell_flow(
+            "MUNC",
+            "2.5",
+            "2.5",
+            Some(json!(false)),
+            Some(("3.5", Some(json!(false)))),
+        );
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum StopLimitFlowOutcome {
         Submit,
@@ -3184,7 +3635,7 @@ mod tests {
             "side": side.as_graphql(), "venue": "XETR", "numberOfShares": shares,
             "estimatedOrderVolume": volume, "isWholePositionSold": full_position,
         });
-        let resolve_response = json!({"data": {"account": {"id": "person-1", "brokerPortfolios": [{"id": "portfolio-1"}]}}}).to_string();
+        let resolve_response = json!({"data": {"account": {"id": "person-1", "brokerPortfolios": [{"id": "portfolio-1", "configuration": "SINGLE"}]}}}).to_string();
         let mut preview_mocks = vec![
             mock_trade_read(
                 &mut server,
@@ -3312,11 +3763,19 @@ mod tests {
             }
             StopLimitFlowOutcome::Expired => {
                 stored.expires_at_epoch = current_epoch_seconds() - 1;
-                upsert_confirmation(stored.clone(), current_epoch_seconds()).unwrap();
+                upsert_confirmation(
+                    &TradeStateLock::acquire().unwrap(),
+                    stored.clone(),
+                    current_epoch_seconds(),
+                )
+                .unwrap();
             }
-            StopLimitFlowOutcome::Consumed => {
-                mark_confirmation_consumed(confirmation_id, current_epoch_seconds()).unwrap()
-            }
+            StopLimitFlowOutcome::Consumed => mark_confirmation_consumed(
+                &TradeStateLock::acquire().unwrap(),
+                confirmation_id,
+                current_epoch_seconds(),
+            )
+            .unwrap(),
             StopLimitFlowOutcome::MissingAcknowledgement => {
                 replay = replay.replace(" --acknowledge-appropriateness-warning", "")
             }
@@ -4493,6 +4952,7 @@ mod tests {
                 selected_venue_status: "TRADABLE_WITHOUT_APPROPRIATENESS".to_string(),
                 selected_venue_unavailability_reason: None,
                 selected_venue_sellable: None,
+                partial_fractional_enabled: None,
             },
             compliance_decision: crate::trade::TradeComplianceDecision::not_required(),
             warning_json: json!({
@@ -4574,7 +5034,9 @@ mod tests {
             selected_venue: "MUNC".to_string(),
             selected_venue_status: "TRADABLE_WITHOUT_APPROPRIATENESS".to_string(),
             selected_venue_unavailability_reason: None,
-            selected_venue_sellable: matches!(side, TradeSide::Sell).then_some(5.0),
+            selected_venue_sellable: matches!(side, TradeSide::Sell)
+                .then(|| SellQuantity::parse("5").unwrap()),
+            partial_fractional_enabled: None,
         }
     }
 
@@ -5233,9 +5695,14 @@ mod tests {
 
     #[test]
     fn resolve_sell_trade_shares_marks_whole_position_when_shares_match_sellable() {
-        let (shares, shares_str, whole) =
-            resolve_sell_trade_shares(2.5, Some("2.5"), "MUNC", Some(2.5))
-                .expect("shares should resolve");
+        let (shares, shares_str, whole) = resolve_sell_trade_shares(
+            2.5,
+            Some("2.5"),
+            "MUNC",
+            Some(&SellQuantity::parse("2.5").unwrap()),
+            None,
+        )
+        .expect("shares should resolve");
 
         assert_eq!(shares, NumberOfShares::Decimal(2.5));
         assert_eq!(shares_str, "2.5");
@@ -5244,9 +5711,14 @@ mod tests {
 
     #[test]
     fn resolve_sell_trade_shares_marks_partial_sale_when_shares_are_below_sellable() {
-        let (shares, shares_str, whole) =
-            resolve_sell_trade_shares(2.0, Some("2"), "MUNC", Some(2.5))
-                .expect("shares should resolve");
+        let (shares, shares_str, whole) = resolve_sell_trade_shares(
+            2.0,
+            Some("2"),
+            "MUNC",
+            Some(&SellQuantity::parse("2.5").unwrap()),
+            None,
+        )
+        .expect("shares should resolve");
 
         assert_eq!(shares, NumberOfShares::Decimal(2.0));
         assert_eq!(shares_str, "2");
@@ -5255,8 +5727,14 @@ mod tests {
 
     #[test]
     fn resolve_sell_trade_shares_rejects_requested_shares_above_sellable() {
-        let err = resolve_sell_trade_shares(3.0, Some("3"), "MUNC", Some(2.5))
-            .expect_err("oversell should fail");
+        let err = resolve_sell_trade_shares(
+            3.0,
+            Some("3"),
+            "MUNC",
+            Some(&SellQuantity::parse("2.5").unwrap()),
+            None,
+        )
+        .expect_err("oversell should fail");
         assert!(
             err.to_string()
                 .contains("shares 3 exceed sellable quantity 2.5 on venue 'MUNC'")
@@ -5265,7 +5743,7 @@ mod tests {
 
     #[test]
     fn resolve_sell_trade_shares_rejects_missing_selected_venue_sellable() {
-        let err = resolve_sell_trade_shares(2.0, Some("2"), "MUNC", None)
+        let err = resolve_sell_trade_shares(2.0, Some("2"), "MUNC", None, None)
             .expect_err("missing sellable should fail");
         assert!(
             err.to_string()

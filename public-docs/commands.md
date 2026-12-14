@@ -9,10 +9,12 @@ available flags. Use `--json` for scripts and integrations.
 
 - [Identity and session](#identity-and-session)
 - [Broker context](#broker-context)
+- [Quotes](#quotes)
 - [Portfolio and market data](#portfolio-and-market-data)
 - [Cash and buying power](#cash-and-buying-power)
 - [Overnight savings](#overnight-savings)
 - [Fixed-Term savings](#fixed-term-savings)
+- [Wealth portfolios and valuation](#wealth-portfolios-and-valuation)
 - [Watchlist, alerts and savings plans](#watchlist-alerts-and-savings-plans)
 - [Trading](#trading)
 - [Trade submission recovery](#recovering-from-a-failed-submission)
@@ -24,7 +26,7 @@ sc whoami
 sc logout
 ```
 
-`sc whoami` also reports `session.local_read_only`; JSON output includes the
+`sc whoami` also reports `session.local_read_only`. JSON output includes the
 boolean at `data.session.local_read_only`.
 
 For session limits, refresh, and revocation, see the
@@ -38,10 +40,24 @@ sc broker context show
 sc broker context select --portfolio-id <PORTFOLIO_ID>
 ```
 
-`sc broker portfolios` discovers accessible broker portfolio IDs without
+`sc broker portfolios` discovers supported personal broker portfolio IDs without
 changing the saved context. The result reports `none_available`,
-`auto_resolved`, or `selection_required`; persist an explicit choice only with
+`auto_resolved`, or `selection_required`. Persist an explicit choice only with
 `sc broker context select --portfolio-id <PORTFOLIO_ID>`.
+
+## Quotes
+
+```bash
+sc quotes --isin US0378331005,IE00B4L5Y983 --json
+```
+
+Consolidated snapshots require login but no portfolio selection. Accepts up to
+**100 distinct ISINs**, comma-separated or through repeated `--isin`. Results
+are deduplicated in first-seen order.
+
+JSON results use a `data.items` array with per-item status `ok`, `not_found`
+or `quote_unavailable`. Prices are decimal strings. Check `quote.is_outdated`
+for staleness. Use `sc broker quote` for portfolio-aware performance.
 
 ## Portfolio and market data
 
@@ -74,6 +90,9 @@ Holdings output keeps securities in `items` and lists crypto coin positions in
 `crypto_items`, including every backing ETP ISIN. Transactions use the same
 separation: broker activity is in `items`, while crypto activity and its
 independent pagination cursor are in `crypto.items` and `crypto.cursor`.
+`--isin` selects securities only; `--crypto-ticker` selects crypto only. With
+both filters, each stream returns its matching instrument. Without either,
+both streams are included.
 Continue each stream with `--cursor` or `--crypto-cursor` while preserving the
 same filters. Transaction lists and details do not include document links.
 View transaction documents in the Scalable app.
@@ -85,8 +104,8 @@ for a security price chart. These two flags are mutually exclusive.
 
 Timeframes: `1d`, `7d`, `1m`, `3m`, `6m`, `ytd`, `1y`, `max`.
 Use `--json` for all points and the separate closing reference point. Portfolio
-JSON includes account/portfolio resolution and a `target: "portfolio"` result;
-monetary fields can be numbers or decimal strings. A series may contain only a
+JSON includes account/portfolio resolution and a `target: "portfolio"` result.
+Monetary fields can be numbers or decimal strings. A series may contain only a
 closing reference and zero data points. Charts contain historical data only,
 with no live updates or calculated percentage returns.
 
@@ -94,11 +113,22 @@ with no live updates or calculated percentage returns.
 each available timeframe. It does not report a relative return percentage.
 
 `sc broker chart` reports `broker_chart_data_unavailable` when the requested
-timeframe is absent from a valid response. Try another timeframe or security;
-the command does not substitute a different chart series. Malformed responses
+timeframe is absent from a valid response. Try another timeframe or security.
+The command does not substitute a different chart series. Malformed responses
 report `broker_response_invalid`.
 
 For cash and buying power, see [Cash and buying power](#cash-and-buying-power).
+
+Use `sc broker performance-matrix --isin US0378331005` to get monthly,
+quarterly and yearly performance. Select one group with
+`--granularity monthly|quarterly|yearly`, or select a quote source with
+`--quote-source` (default: consolidated). Each entry contains its year,
+its month or quarter where applicable, and absolute and relative performance
+as decimal strings. The matrix currency applies to absolute values. Relative
+performance is a ratio: `0.05` means a 5% gain. Completed periods use their
+calendar-end close; the current month, quarter, or year uses the latest
+available quote and is not a final period return.
+An unavailable matrix is returned as `matrix: null`. Use `--json` for automation.
 
 `sc broker candlesticks` returns open, high, low, and close decimal strings and
 UTC interval bounds. It preserves backend values and order without generating
@@ -108,8 +138,8 @@ and `max`.
 
 `--quote-source` accepts `consolidated` (the default), `gettex`/`MUNC`,
 `eix`/`SEIX`, and `vestima`/`XVES`, case-insensitively. Availability varies by
-source, security, and timeframe; the command never substitutes another source.
-Empty history in a present series returns `candlesticks: []`; missing or
+source, security, and timeframe. The command never substitutes another source.
+Empty history in a present series returns `candlesticks: []`. Missing or
 malformed series report `broker_response_invalid`.
 
 `sc broker holdings`, `sc broker quote`, and `sc broker watchlist` (listing)
@@ -119,21 +149,22 @@ always uses consolidated quotes.
 `sc broker order-venues` lists the supported venues currently enabled for the
 resolved portfolio. Its `venue` values (`gettex`, `xetra`, or `eix`) are valid
 inputs for trade previews with `--venue`. The list does not prove that a
-particular security or order is tradable; run a fresh trade preview to validate
+particular security or order is tradable. Run a fresh trade preview to validate
 the selected venue and order inputs.
 
 `sc broker portfolio-groups` returns all groups, their items, group-level since-buy
 performance, and ungrouped holdings. Add `--group-id <GROUP_ID>` to narrow the
-result to one existing group; filtered reads keep the same JSON shape but return
+result to one existing group. Filtered reads keep the same JSON shape but return
 an empty `ungrouped_items` list.
 
 Manage group metadata with lifecycle commands. `update` changes only the supplied
-fields; use `--clear-description` to remove an existing description.
+fields. Use `--clear-description` to remove an existing description.
 
 ```bash
 sc broker portfolio-groups create --name "AI portfolio" --description "tracked by agent"
 sc broker portfolio-groups update --group-id <GROUP_ID> --name "Long-term portfolio"
 sc broker portfolio-groups update --group-id <GROUP_ID> --clear-description
+sc broker portfolio-groups reorder --group-ids group-c,group-a,group-b
 sc broker portfolio-groups delete --group-id <GROUP_ID>
 sc broker portfolio-groups assign --group-id <GROUP_ID> --isin US0378331005 --isin IE00B4ND3602
 sc broker portfolio-groups unassign --group-id <GROUP_ID> --isin US0378331005
@@ -143,6 +174,14 @@ sc broker portfolio-groups unassign --group-id <GROUP_ID> --isin US0378331005
 from any other group. `unassign` removes holdings from the named group and returns them
 to the ungrouped holdings list. Assigning a holding already in the target group, or
 unassigning one that is not in it, returns a validation error.
+
+`reorder` sets the complete group order. Supply every current group ID exactly
+once, including empty groups. IDs are case-sensitive, and surrounding whitespace
+is ignored. Read `sc broker portfolio-groups` for the current IDs. Missing,
+unknown, blank, or duplicate IDs return a validation error without changing the
+order. An unchanged order succeeds without a write. The command returns the
+current group state after a successful reorder. A concurrent change can still
+cause the backend to reject the request.
 
 `sc broker derivatives search` supports derivative discovery for a known
 underlying ISIN. The selected derivative ISIN can then be quoted with
@@ -168,7 +207,7 @@ Key fields include:
 
 The response also includes pending buy-order amounts, estimated taxes, and
 derivatives-specific availability. Values unavailable from the backend are
-returned as `null`; do not interpret them as zero.
+returned as `null`. Do not interpret them as zero.
 
 ## Overnight savings
 
@@ -179,9 +218,9 @@ sc overnight transactions --page-size 50 --type-filter interest
 sc overnight transactions --savings-account-id <SAVINGS_ACCOUNT_ID> --json
 ```
 
-`sc overnight` shows the dedicated overnight savings summary. It
-auto-resolves the savings account when exactly one active account is accessible;
-otherwise, provide `--savings-account-id`.
+`sc overnight` shows the dedicated overnight savings summary for supported
+personal accounts. It auto-resolves the savings account when exactly one active
+account is accessible. Otherwise, provide `--savings-account-id`.
 
 `sc overnight transactions` lists the deposits, withdrawals, interest, and
 other cash transactions for the selected overnight account. It supports cursor
@@ -200,14 +239,14 @@ sc fixed-term details --fixed-term-account-id <FIXED_TERM_ACCOUNT_ID> --json
 
 List your supported personal accounts, then use a returned ID to view the deposit,
 term, rates, maturity, accrued gross interest, estimated payout, auto-renewal setting,
-and available trustee allocation. Amounts and rates are decimal strings in JSON;
-unavailable values are `null` (shown as `<unavailable>` in text).
+and available trustee allocation. Amounts and rates are decimal strings in JSON.
+Unavailable values are `null` (shown as `<unavailable>` in text).
 
 Supported states are `PENDING`, `ACTIVE`, and `CANCELLATION_REQUESTED`. Junior
 accounts and unfinished onboarding (`CREATED` / `DOI_ACCEPTED`) are excluded,
 including when an ID is supplied directly. The backend does not currently return
 terminal accounts. Estimated payout is the backend estimate, not a guaranteed
-amount. These commands only read data; they do not create, cancel, withdraw from,
+amount. These commands only read data. They do not create, cancel, withdraw from,
 or change auto-renewal for an account.
 
 Unrecognized ownership or state values are reported as invalid backend responses.
@@ -223,7 +262,7 @@ sc broker price-alerts add --ticker BTC --price 45000.00
 sc broker price-alerts remove --alert-id <ALERT_ID>
 sc broker savings-plans
 sc broker savings-plans config --isin US0378331005
-# Phase 1: preview; this does not create or update a plan.
+# Phase 1: preview. This does not create or update a plan.
 sc broker savings-plans add --isin US0378331005 --amount 100
 # Phase 2: run only after a separate affirmative client confirmation.
 sc broker savings-plans add --isin US0378331005 --amount 100 --confirm <CONFIRMATION_ID>
@@ -246,7 +285,7 @@ selected day.
 
 If phase 2 has an unknown outcome, do not retry it. Run
 `sc broker savings-plans` for the same account and portfolio to inspect the
-result; only that successful list clears the local safety gate for a later,
+result. Only that successful list clears the local safety gate for a later,
 deliberately new preview.
 
 ## Trading
@@ -291,6 +330,17 @@ The same confirmation model applies to sell orders:
 sc broker trade sell --isin US0378331005 --shares 1 --order-type market
 sc broker trade cancel --order-id <ORDER_ID>
 ```
+
+SELL quantities are compared exactly against the selected venue's sellable
+holdings and preserved through the cost request, preview, confirmation and order
+request. When the portfolio explicitly disables partial fractional trading, a
+fractional sale below those holdings returns `trade_fractional_sell_unsupported`
+with exit code `10`, before creating a preview or submitting an order.
+
+Full-position sales and requests with enabled or unavailable fractional-trading
+policy continue to backend validation. A preview does not guarantee acceptance:
+holdings and policy are checked again when confirming. If you change the quantity
+or venue after a rejection, request and review a new preview before confirming.
 
 Supported order types:
 
@@ -348,7 +398,7 @@ value is not a guaranteed live quote. Use the existing cancellation command to
 cancel a pending trailing order.
 
 Trade cancellation is a separate single-step command for pending orders. Use
-the `order_id` returned by `sc broker trade buy` or `sc broker trade sell`; it
+the `order_id` returned by `sc broker trade buy` or `sc broker trade sell`. It
 is the same ID shown in `sc broker transactions`.
 
 You can configure [local trade controls](configuration.md#local-trade-controls)
@@ -375,3 +425,26 @@ and obtain a separate affirmative confirmation before submitting.
 
 If the error explicitly reports a backend rejection, treat the submission as
 failed and review the reported reason before trying again.
+
+## Wealth portfolios and valuation
+
+```bash
+sc wealth portfolios --json
+sc wealth overview
+sc wealth overview --portfolio-id <WEALTH_PORTFOLIO_ID> --json
+```
+
+These authenticated reads work in local read-only sessions. Discovery lists
+accessible personal Wealth portfolios. An empty list succeeds. Overview selects
+a sole portfolio automatically. With multiple portfolios, pass an ID from
+`wealth portfolios`. Wealth selection is independent of saved Broker context.
+
+Overview returns current valuation, absolute and simple/time-weighted returns,
+and the original timestamp without timezone conversion. JSON financial values
+are decimal strings. Rates are fractions (`"0.05"` means 5%). Monetary amounts
+are in EUR, and human output renders rates as percentages.
+
+`valuation_status` is `available` for a valid snapshot, including genuine zeros,
+and `unavailable` for a null snapshot. Unavailable values and optional missing
+returns stay `null`. Malformed responses fail. Holdings, history and Wealth
+mutations are outside these commands.

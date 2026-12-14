@@ -4,9 +4,11 @@ use serde_json::{Value, json};
 use crate::cli::WhoamiArgs;
 use crate::config::AppConfig;
 use crate::graphql::run_whoami_query;
+use crate::identity::session_refresh::{
+    execute_with_refresh_retry, refresh_loaded_session_if_needed,
+};
 use crate::print_whoami_text;
 use crate::session::{SessionManager, SessionMode};
-use crate::session_refresh::{execute_with_refresh_retry, refresh_loaded_session_if_needed};
 use crate::transport_security::validate_env_transport_security;
 
 struct WhoamiResult {
@@ -24,6 +26,7 @@ fn load_whoami_result(
     crate::channel::require_current_channel(stored.env)?;
     // Report the mode from the session snapshot used to start this command.
     let local_read_only = stored.mode == Some(SessionMode::LocalReadOnly);
+    let access_context = crate::graphql::GraphqlAccessContext::with_session_mode(stored.mode);
     let env = stored.env;
     let env_cfg = crate::channel::current_env_config();
     validate_env_transport_security(&env_cfg)?;
@@ -36,6 +39,7 @@ fn load_whoami_result(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| run_whoami_query(&env_cfg.graphql_url, token, &person_id, dpop_options),
     )?;
@@ -189,14 +193,14 @@ Avd7QBCxvqXU+7acaZ2xxaV4
     }
 
     fn ensure_runtime_dpop_key(config: &AppConfig) {
-        crate::dpop::DpopKeyMaterial::load_or_create_for_options(
+        crate::platform::dpop::DpopKeyMaterial::load_or_create_for_options(
             &crate::channel::current_dpop_runtime_options(config),
         )
         .expect("create runtime dpop key");
     }
 
     fn current_runtime_dpop_thumbprint(config: &AppConfig) -> String {
-        crate::dpop::DpopKeyMaterial::load_existing_for_options(
+        crate::platform::dpop::DpopKeyMaterial::load_existing_for_options(
             &crate::channel::current_dpop_runtime_options(config),
         )
         .expect("load runtime dpop key")
@@ -271,7 +275,6 @@ Avd7QBCxvqXU+7acaZ2xxaV4
         Session {
             access_token: make_verified_token(env_cfg, json!({})),
             refresh_token: Some("refresh-1".to_string()),
-            id_token: Some("id-token".to_string()),
             expires_at: Some(expires_at),
             person_id: "p-1".to_string(),
             source: LoginSource::DeviceCode,
@@ -618,7 +621,7 @@ Avd7QBCxvqXU+7acaZ2xxaV4
 
         assert_eq!(
             err.to_string(),
-            crate::dpop::DPOP_SESSION_KEY_RELOGIN_MESSAGE
+            crate::platform::dpop::session_key_relogin_message()
         );
         assert!(!err.to_string().contains("Stored active session is invalid"));
         assert_eq!(classify_error(&err).code, "refresh_relogin_required");

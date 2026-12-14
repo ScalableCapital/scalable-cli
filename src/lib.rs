@@ -1,7 +1,10 @@
 #![warn(clippy::all)]
 
+use crate::platform::EXECUTABLE_NAME;
+
 mod active_session;
 mod auth;
+mod broker;
 mod broker_candlesticks;
 mod broker_commands;
 mod broker_context;
@@ -17,40 +20,33 @@ mod channel;
 mod cli;
 mod command_handlers;
 mod config;
-pub mod dpop;
+mod diagnostic;
 mod execution_context;
-mod fixed_term_commands;
-mod fixed_term_projections;
-mod fixed_term_queries;
-#[cfg(test)]
-mod fixed_term_tests;
+mod fixed_term;
 mod graphql;
 mod helpers;
+mod identity;
+mod isin;
 mod machine;
-mod overnight_commands;
-mod overnight_projections;
-mod overnight_queries;
-mod overnight_query_execution;
-mod overnight_shared;
+mod overnight;
 mod payload_fingerprint;
+pub mod platform;
 mod quote_source;
+mod quotes;
 mod savings_plan_confirmation;
 mod savings_plan_presentation;
 pub mod session;
-mod session_refresh;
 pub mod token;
 mod token_verifier;
 pub mod trade;
-mod trade_attempt;
-mod trade_confirmation;
-mod trade_controls;
 mod trade_execution;
 mod trade_presentation;
 mod trade_venue;
 pub mod transport_security;
 #[cfg(feature = "channel-prod")]
 mod update_check;
-pub use crate::machine::{human_error_message, user_error_message};
+mod wealth;
+pub use crate::machine::{human_error_message, print_human_error, user_error_message};
 
 use std::io::Write;
 
@@ -59,6 +55,8 @@ use clap::{Parser, error::ErrorKind};
 use serde_json::{Value, json};
 
 use crate::auth::{login_with_device_code, revoke_tokens_on_logout_best_effort};
+use crate::broker::trade::controls::TradeControlsPolicy;
+use crate::broker::trade::state::clear_on_logout as clear_trade_state_on_logout;
 use crate::broker_commands::{
     HumanBrokerOutput, bootstrap_broker_context_after_login, run_broker_command_human,
     run_broker_command_machine,
@@ -67,17 +65,17 @@ use crate::broker_context::delete_context as delete_broker_context;
 use crate::cli::{
     BrokerCommand, BrokerContextCommand, BrokerDerivativesCommand, BrokerPortfolioGroupsCommand,
     BrokerPriceAlertsCommand, BrokerSavingsPlansCommand, BrokerTradeCommand,
-    BrokerTransactionCommand, BrokerWatchlistCommand, Cli, Commands, FixedTermCommand,
-    OvernightCommand,
+    BrokerTransactionCommand, BrokerWatchlistCommand, Cli, Commands, OvernightCommand,
 };
 use crate::command_handlers::{run_human_whoami_command, run_machine_whoami_command};
 use crate::config::{AppConfig, EnvConfig, TargetEnv};
-use crate::dpop::DpopRuntimeOptions;
 use crate::execution_context::{ExecutionContext, ParseFailureContext};
+use crate::fixed_term::FixedTermCommand;
 use crate::machine::{print_clap_error, print_error, print_success};
-use crate::overnight_commands::{
+use crate::overnight::{
     HumanOvernightOutput, run_overnight_command_human, run_overnight_command_machine,
 };
+use crate::platform::dpop::DpopRuntimeOptions;
 use crate::savings_plan_confirmation::clear_on_logout as clear_savings_plan_confirmation_on_logout;
 use crate::savings_plan_presentation::{
     COMPLIANCE_RULE_ID as SAVINGS_PLAN_COMPLIANCE_RULE_ID,
@@ -86,9 +84,6 @@ use crate::savings_plan_presentation::{
 };
 use crate::session::{SessionManager, SessionMode};
 use crate::trade::TradeSide;
-use crate::trade_attempt::delete_attempt_store;
-use crate::trade_confirmation::delete_confirmation_store;
-use crate::trade_controls::TradeControlsPolicy;
 use crate::trade_presentation::{
     presentation_required_leaf_paths as trade_presentation_required_leaf_paths,
     presentation_section_order_keys as trade_presentation_section_order_keys,
@@ -147,6 +142,14 @@ pub(crate) fn command_requests_json_envelope(command: &Commands) -> bool {
         Commands::Login(_) => false,
         Commands::Logout(args) => args.json,
         Commands::Whoami(args) => args.json,
+        Commands::Quotes(args) => args.json,
+        Commands::Wealth(args) => {
+            args.json
+                || match &args.command {
+                    wealth::WealthCommand::Portfolios(args) => args.json,
+                    wealth::WealthCommand::Overview(args) => args.json,
+                }
+        }
         Commands::FixedTerm(args) => match &args.command {
             FixedTermCommand::List(args) => args.json,
             FixedTermCommand::Details(args) => args.json,
@@ -162,6 +165,10 @@ pub(crate) fn command_requests_json_envelope(command: &Commands) -> bool {
 
 fn normalize_command(command: Commands) -> Result<Commands> {
     match command {
+        Commands::Quotes(args) => {
+            args.validate()?;
+            Ok(Commands::Quotes(args))
+        }
         Commands::Overnight(args) => Ok(Commands::Overnight(normalize_overnight_args(args)?)),
         Commands::Broker(args) => Ok(Commands::Broker(crate::cli::BrokerArgs {
             command: normalize_broker_command(args.command)?,
@@ -271,12 +278,12 @@ fn reject_watchlist_list_only_flags(
 ) -> Result<()> {
     if include_year_to_date {
         bail!(
-            "Broker input invalid: `--include-year-to-date` is only supported for `sc broker watchlist` without `add` or `remove`"
+            "Broker input invalid: `--include-year-to-date` is only supported for `{EXECUTABLE_NAME} broker watchlist` without `add` or `remove`"
         );
     }
     if quote_source.is_some() {
         bail!(
-            "Broker input invalid: `--quote-source` is only supported for `sc broker watchlist` without `add` or `remove`"
+            "Broker input invalid: `--quote-source` is only supported for `{EXECUTABLE_NAME} broker watchlist` without `add` or `remove`"
         );
     }
     Ok(())
@@ -335,7 +342,7 @@ fn normalize_price_alert_args(
 fn reject_price_alert_list_only_flags(active_only: bool) -> Result<()> {
     if active_only {
         bail!(
-            "Broker input invalid: `--active-only` is only supported for `sc broker price-alerts` without `add` or `remove`"
+            "Broker input invalid: `--active-only` is only supported for `{EXECUTABLE_NAME} broker price-alerts` without `add` or `remove`"
         );
     }
 
@@ -432,7 +439,7 @@ fn normalize_portfolio_groups_args(
                 && !update_args.clear_description
             {
                 bail!(
-                    "Broker input invalid: one of `--name`, `--description`, or `--clear-description` is required for `sc broker portfolio-groups update`"
+                    "Broker input invalid: one of `--name`, `--description`, or `--clear-description` is required for `{EXECUTABLE_NAME} broker portfolio-groups update`"
                 );
             }
             inherit_portfolio_id_and_json(
@@ -443,6 +450,21 @@ fn normalize_portfolio_groups_args(
             );
             Ok(crate::cli::BrokerPortfolioGroupsArgs {
                 command: Some(BrokerPortfolioGroupsCommand::Update(update_args)),
+                portfolio_id: None,
+                group_id: None,
+                json: false,
+            })
+        }
+        Some(BrokerPortfolioGroupsCommand::Reorder(mut reorder_args)) => {
+            reject_portfolio_groups_read_only_group_id(group_id.as_deref())?;
+            inherit_portfolio_id_and_json(
+                &mut reorder_args.portfolio_id,
+                &mut reorder_args.json,
+                portfolio_id,
+                json,
+            );
+            Ok(crate::cli::BrokerPortfolioGroupsArgs {
+                command: Some(BrokerPortfolioGroupsCommand::Reorder(reorder_args)),
                 portfolio_id: None,
                 group_id: None,
                 json: false,
@@ -505,7 +527,7 @@ fn normalize_portfolio_groups_args(
 fn reject_portfolio_groups_read_only_group_id(group_id: Option<&str>) -> Result<()> {
     if group_id.is_some() {
         bail!(
-            "Broker input invalid: `--group-id` is only supported for `sc broker portfolio-groups` without a subcommand"
+            "Broker input invalid: `--group-id` is only supported for `{EXECUTABLE_NAME} broker portfolio-groups` without a subcommand"
         );
     }
 
@@ -542,6 +564,7 @@ fn broker_command_requests_json(command: &BrokerCommand) -> bool {
         BrokerCommand::PortfolioGroups(args) => match &args.command {
             Some(BrokerPortfolioGroupsCommand::Create(create_args)) => create_args.json,
             Some(BrokerPortfolioGroupsCommand::Update(update_args)) => update_args.json,
+            Some(BrokerPortfolioGroupsCommand::Reorder(reorder_args)) => reorder_args.json,
             Some(BrokerPortfolioGroupsCommand::Delete(delete_args)) => delete_args.json,
             Some(BrokerPortfolioGroupsCommand::Assign(assign_args)) => assign_args.json,
             Some(BrokerPortfolioGroupsCommand::Unassign(unassign_args)) => unassign_args.json,
@@ -557,6 +580,7 @@ fn broker_command_requests_json(command: &BrokerCommand) -> bool {
             BrokerDerivativesCommand::Search(search_args) => search_args.json,
         },
         BrokerCommand::Chart(args) => args.json,
+        BrokerCommand::PerformanceMatrix(args) => args.json,
         BrokerCommand::Candlesticks(args) => args.json,
         BrokerCommand::Quote(args) => args.json,
         BrokerCommand::SecurityNews(args) => args.json,
@@ -579,10 +603,12 @@ fn broker_command_requests_json(command: &BrokerCommand) -> bool {
     }
 }
 
-pub(crate) fn resolve_active_env(session_manager: &SessionManager) -> Result<TargetEnv> {
-    let stored = session_manager.load_required_active()?;
-    crate::channel::require_current_channel(stored.env)?;
-    Ok(stored.env)
+fn run_wealth_command_human(
+    command: wealth::WealthCommand,
+    config: &AppConfig,
+    sessions: &mut SessionManager,
+) -> Result<Vec<String>> {
+    Ok(wealth::execute(command, config, sessions)?.render())
 }
 
 fn run_human_command(
@@ -646,9 +672,21 @@ fn run_human_command(
         Commands::Whoami(args) => {
             run_human_whoami_command(args, config, session_manager)?;
         }
+        Commands::Quotes(args) => {
+            let payload = quotes::execute(args, config, session_manager)?;
+            print_human_lines(&quotes::render(&payload));
+        }
+        Commands::Wealth(args) => {
+            print_human_lines(&run_wealth_command_human(
+                args.command,
+                config,
+                session_manager,
+            )?);
+        }
         Commands::FixedTerm(args) => {
-            let payload = fixed_term_commands::execute(args.command, config, session_manager)?;
-            print_human_lines(&fixed_term_commands::render(&payload));
+            let payload = fixed_term::execute(args.command, config, session_manager)
+                .map_err(machine::preserve_legacy_human_error)?;
+            print_human_lines(&fixed_term::render(&payload));
         }
         Commands::Overnight(args) => {
             let payload = run_overnight_command_human(args, config, session_manager)?;
@@ -773,9 +811,11 @@ fn run_machine_command(
             Ok(json!({"logged_out": false}))
         }
         Commands::Whoami(args) => run_machine_whoami_command(args, config, session_manager),
-        Commands::FixedTerm(args) => {
-            fixed_term_commands::execute(args.command, config, session_manager)
+        Commands::Quotes(args) => Ok(json!(quotes::execute(args, config, session_manager)?)),
+        Commands::Wealth(args) => {
+            Ok(wealth::execute(args.command, config, session_manager)?.into_json())
         }
+        Commands::FixedTerm(args) => fixed_term::execute(args.command, config, session_manager),
         Commands::Overnight(args) => run_overnight_command_machine(args, config, session_manager),
         Commands::Broker(args) => run_broker_command_machine(args, config, session_manager),
         Commands::Capabilities(_) => Ok(machine_capabilities(config)),
@@ -788,8 +828,7 @@ fn cleanup_broker_context_best_effort() {
 
 fn cleanup_local_artifacts_on_logout_best_effort() {
     cleanup_broker_context_best_effort();
-    let _ = delete_attempt_store();
-    let _ = delete_confirmation_store();
+    let _ = clear_trade_state_on_logout();
     let _ = clear_savings_plan_confirmation_on_logout();
 }
 
@@ -823,7 +862,7 @@ fn finalize_login_human(
 
 fn machine_capabilities(config: &AppConfig) -> Value {
     let trade_controls = TradeControlsPolicy::from_app_config(config).capabilities_payload();
-    json!({
+    let mut capabilities = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "output": "json_envelope",
         "auth": {
@@ -834,10 +873,11 @@ fn machine_capabilities(config: &AppConfig) -> Value {
             "login",
             "logout",
             "whoami",
+            "quotes",
             "overnight",
             "overnight.transactions",
-            "fixed-term.list",
-            "fixed-term.details",
+            fixed_term::COMMAND_NAMES[0],
+            fixed_term::COMMAND_NAMES[1],
             "broker.context.show",
             "broker.context.select",
             "broker.portfolios",
@@ -850,6 +890,7 @@ fn machine_capabilities(config: &AppConfig) -> Value {
             "broker.portfolio-groups",
             "broker.portfolio-groups.create",
             "broker.portfolio-groups.update",
+            "broker.portfolio-groups.reorder",
             "broker.portfolio-groups.delete",
             "broker.portfolio-groups.assign",
             "broker.portfolio-groups.unassign",
@@ -859,6 +900,7 @@ fn machine_capabilities(config: &AppConfig) -> Value {
             "broker.search",
             "broker.derivatives.search",
             "broker.chart",
+            "broker.performance-matrix",
             "broker.candlesticks",
             "broker.quote",
             "broker.security-news",
@@ -875,6 +917,7 @@ fn machine_capabilities(config: &AppConfig) -> Value {
             "capabilities"
         ],
         "command_metadata": {
+            "quotes": quotes::capability_metadata(),
             "broker.chart": {
                 "targets": ["security", "portfolio"],
                 "historical_only": true
@@ -890,10 +933,10 @@ fn machine_capabilities(config: &AppConfig) -> Value {
                 "phase_1": "Run trade buy args with exactly one of --amount or --shares, and without --confirm, to preview and receive confirmation id.",
                 "phase_2": "Repeat the same trade buy args with exactly one of --amount or --shares and --confirm <id> to submit, and add --acknowledge-appropriateness-warning when phase 1 requires acknowledgement of an appropriateness warning.",
                 "preferred_output": "json",
-                "phase_1_command_template_json": "sc broker trade buy --isin <ISIN> --amount <AMOUNT> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] --json",
-                "phase_2_command_template_json": "sc broker trade buy --isin <ISIN> --amount <AMOUNT> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] --confirm <CONFIRMATION_ID> [--acknowledge-appropriateness-warning] --json",
-                "phase_1_command_template_json_shares": "sc broker trade buy --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] --json",
-                "phase_2_command_template_json_shares": "sc broker trade buy --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] --confirm <CONFIRMATION_ID> [--acknowledge-appropriateness-warning] --json",
+                "phase_1_command_template_json": format!("{EXECUTABLE_NAME} broker trade buy --isin <ISIN> --amount <AMOUNT> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] --json"),
+                "phase_2_command_template_json": format!("{EXECUTABLE_NAME} broker trade buy --isin <ISIN> --amount <AMOUNT> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] --confirm <CONFIRMATION_ID> [--acknowledge-appropriateness-warning] --json"),
+                "phase_1_command_template_json_shares": format!("{EXECUTABLE_NAME} broker trade buy --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] --json"),
+                "phase_2_command_template_json_shares": format!("{EXECUTABLE_NAME} broker trade buy --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] --confirm <CONFIRMATION_ID> [--acknowledge-appropriateness-warning] --json"),
                 "raw_json_not_recommended_for_humans": true,
                 "phase_1_presentation_requirement": {
                     "rule_id": "pre_trade_full_disclosure_v1",
@@ -915,8 +958,8 @@ fn machine_capabilities(config: &AppConfig) -> Value {
                 "phase_1": "Run trade sell args without --confirm to preview and receive confirmation id.",
                 "phase_2": "Repeat the same trade sell args with --confirm <id> to submit.",
                 "preferred_output": "json",
-                "phase_1_command_template_json": "sc broker trade sell --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit|trailing-stop> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--trail-amount <EUR> | --trail-percent <PERCENT>] [--venue <VENUE>] --json",
-                "phase_2_command_template_json": "sc broker trade sell --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit|trailing-stop> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--trail-amount <EUR> | --trail-percent <PERCENT>] [--venue <VENUE>] --confirm <CONFIRMATION_ID> --json",
+                "phase_1_command_template_json": format!("{EXECUTABLE_NAME} broker trade sell --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit|trailing-stop> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--trail-amount <EUR> | --trail-percent <PERCENT>] [--venue <VENUE>] --json"),
+                "phase_2_command_template_json": format!("{EXECUTABLE_NAME} broker trade sell --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit|trailing-stop> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--trail-amount <EUR> | --trail-percent <PERCENT>] [--venue <VENUE>] --confirm <CONFIRMATION_ID> --json"),
                 "raw_json_not_recommended_for_humans": true,
                 "phase_1_presentation_requirement": {
                     "rule_id": "pre_trade_full_disclosure_v1",
@@ -938,8 +981,8 @@ fn machine_capabilities(config: &AppConfig) -> Value {
                 "phase_1": "Run savings-plans add without --confirm to preview the full ex-ante cost disclosure and receive a confirmation id.",
                 "phase_2": "Repeat the identical savings-plans add arguments with --confirm <id> only after explicit affirmative client confirmation in a separate interaction.",
                 "preferred_output": "json",
-                "phase_1_command_template_json": "sc broker savings-plans add --isin <ISIN> --amount <AMOUNT> [--frequency <FREQUENCY>] [--day-of-month <DAY>] [--year-month <YYYY-MM>] [--dynamization-rate <RATE>] [--payment-method <METHOD>] [--appropriateness-id <ID>] [--acknowledged-appropriateness-warning-version <VERSION>] --json",
-                "phase_2_command_template_json": "sc broker savings-plans add --isin <ISIN> --amount <AMOUNT> [same options] --confirm <CONFIRMATION_ID> --json",
+                "phase_1_command_template_json": format!("{EXECUTABLE_NAME} broker savings-plans add --isin <ISIN> --amount <AMOUNT> [--frequency <FREQUENCY>] [--day-of-month <DAY>] [--year-month <YYYY-MM>] [--dynamization-rate <RATE>] [--payment-method <METHOD>] [--appropriateness-id <ID>] [--acknowledged-appropriateness-warning-version <VERSION>] --json"),
+                "phase_2_command_template_json": format!("{EXECUTABLE_NAME} broker savings-plans add --isin <ISIN> --amount <AMOUNT> [same options] --confirm <CONFIRMATION_ID> --json"),
                 "raw_json_not_recommended_for_humans": true,
                 "phase_1_presentation_requirement": {
                     "rule_id": SAVINGS_PLAN_COMPLIANCE_RULE_ID,
@@ -964,7 +1007,13 @@ fn machine_capabilities(config: &AppConfig) -> Value {
             "network_or_backend_error": 30,
             "generic_error": 1
         }
-    })
+    });
+    if let Some(commands) = capabilities["commands"].as_array_mut() {
+        commands.extend(wealth::COMMAND_NAMES.map(|name| json!(name)));
+    }
+    capabilities["command_metadata"]["wealth.portfolios"] = wealth::capabilities();
+    capabilities["command_metadata"]["wealth.overview"] = wealth::overview_capabilities();
+    capabilities
 }
 
 pub(crate) fn machine_command_name(command: &Commands) -> &'static str {
@@ -972,10 +1021,12 @@ pub(crate) fn machine_command_name(command: &Commands) -> &'static str {
         Commands::Login(_) => "login",
         Commands::Logout(_) => "logout",
         Commands::Whoami(_) => "whoami",
-        Commands::FixedTerm(args) => match &args.command {
-            FixedTermCommand::List(_) => "fixed-term.list",
-            FixedTermCommand::Details(_) => "fixed-term.details",
+        Commands::Quotes(_) => "quotes",
+        Commands::Wealth(args) => match &args.command {
+            wealth::WealthCommand::Portfolios(_) => "wealth.portfolios",
+            wealth::WealthCommand::Overview(_) => "wealth.overview",
         },
+        Commands::FixedTerm(args) => args.command.name(),
         Commands::Overnight(args) => match &args.command {
             Some(OvernightCommand::Transactions(_)) => "overnight.transactions",
             None => "overnight",
@@ -1003,6 +1054,7 @@ fn broker_machine_command_name(command: &BrokerCommand) -> &'static str {
         BrokerCommand::PortfolioGroups(args) => match &args.command {
             Some(BrokerPortfolioGroupsCommand::Create(_)) => "broker.portfolio-groups.create",
             Some(BrokerPortfolioGroupsCommand::Update(_)) => "broker.portfolio-groups.update",
+            Some(BrokerPortfolioGroupsCommand::Reorder(_)) => "broker.portfolio-groups.reorder",
             Some(BrokerPortfolioGroupsCommand::Delete(_)) => "broker.portfolio-groups.delete",
             Some(BrokerPortfolioGroupsCommand::Assign(_)) => "broker.portfolio-groups.assign",
             Some(BrokerPortfolioGroupsCommand::Unassign(_)) => "broker.portfolio-groups.unassign",
@@ -1018,6 +1070,7 @@ fn broker_machine_command_name(command: &BrokerCommand) -> &'static str {
             BrokerDerivativesCommand::Search(_) => "broker.derivatives.search",
         },
         BrokerCommand::Chart(_) => "broker.chart",
+        BrokerCommand::PerformanceMatrix(_) => "broker.performance-matrix",
         BrokerCommand::Candlesticks(_) => "broker.candlesticks",
         BrokerCommand::Quote(_) => "broker.quote",
         BrokerCommand::SecurityNews(_) => "broker.security-news",
@@ -1333,7 +1386,6 @@ mod tests {
                 session: Session {
                     access_token: "access-token".to_string(),
                     refresh_token: Some("refresh-token".to_string()),
-                    id_token: None,
                     expires_at: Some(9_999_999_999),
                     person_id: "person-1".to_string(),
                     source: LoginSource::DeviceCode,
@@ -1518,7 +1570,7 @@ mod tests {
 
     #[test]
     fn portfolio_groups_lifecycle_inherits_parent_flags_for_every_leaf() {
-        let cases: [(&[&str], &str); 5] = [
+        let cases: [(&[&str], &str); 7] = [
             (
                 &[
                     "sc",
@@ -1595,6 +1647,34 @@ mod tests {
                 ],
                 "broker.portfolio-groups.unassign",
             ),
+            (
+                &[
+                    "sc",
+                    "broker",
+                    "portfolio-groups",
+                    "--portfolio-id",
+                    "p-parent",
+                    "--json",
+                    "reorder",
+                    "--group-ids",
+                    "group-2,group-1",
+                ],
+                "broker.portfolio-groups.reorder",
+            ),
+            (
+                &[
+                    "sc",
+                    "broker",
+                    "portfolio-groups",
+                    "reorder",
+                    "--group-ids",
+                    "group-2,group-1",
+                    "--portfolio-id",
+                    "p-parent",
+                    "--json",
+                ],
+                "broker.portfolio-groups.reorder",
+            ),
         ];
 
         for (args, expected_command_name) in cases {
@@ -1612,6 +1692,10 @@ mod tests {
                         assert!(args.json);
                     }
                     Some(BrokerPortfolioGroupsCommand::Update(args)) => {
+                        assert_eq!(args.portfolio_id.as_deref(), Some("p-parent"));
+                        assert!(args.json);
+                    }
+                    Some(BrokerPortfolioGroupsCommand::Reorder(args)) => {
                         assert_eq!(args.portfolio_id.as_deref(), Some("p-parent"));
                         assert!(args.json);
                     }
@@ -1636,7 +1720,7 @@ mod tests {
 
     #[test]
     fn portfolio_groups_lifecycle_rejects_parent_group_id_for_every_leaf() {
-        let cases: [&[&str]; 5] = [
+        let cases: [&[&str]; 6] = [
             &[
                 "sc",
                 "broker",
@@ -1692,6 +1776,16 @@ mod tests {
                 "group-child",
                 "--isin",
                 "US0378331005",
+            ],
+            &[
+                "sc",
+                "broker",
+                "portfolio-groups",
+                "--group-id",
+                "group-parent",
+                "reorder",
+                "--group-ids",
+                "group-2,group-1",
             ],
         ];
 

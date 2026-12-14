@@ -1,7 +1,11 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::helpers::{broker_transactions_status_help, broker_transactions_type_filter_help};
-use crate::overnight_queries::overnight_transactions_type_filter_help;
+use crate::broker::transactions::{
+    broker_transactions_status_help, broker_transactions_type_filter_help,
+};
+use crate::fixed_term::FixedTermArgs;
+use crate::overnight::queries::overnight_transactions_type_filter_help;
+use crate::platform::EXECUTABLE_NAME;
 use crate::quote_source::QuoteSource;
 
 fn non_empty_trimmed_value(raw: &str) -> Result<String, String> {
@@ -14,11 +18,12 @@ fn non_empty_trimmed_value(raw: &str) -> Result<String, String> {
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "sc",
+    name = EXECUTABLE_NAME,
+    bin_name = EXECUTABLE_NAME,
     about = "Scalable Capital CLI",
     long_about = "Scalable Capital CLI",
     version,
-    after_help = "Examples:\n  sc login\n  sc overnight\n  sc broker context select --portfolio-id <PORTFOLIO_ID>\n  sc broker overview"
+    after_help = format!("Examples:\n  {EXECUTABLE_NAME} login\n  {EXECUTABLE_NAME} overnight\n  {EXECUTABLE_NAME} broker context select --portfolio-id <PORTFOLIO_ID>\n  {EXECUTABLE_NAME} broker overview")
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -34,10 +39,13 @@ pub enum Commands {
     Logout(LogoutArgs),
     #[command(about = "Run the built-in WhoAmI query")]
     Whoami(WhoamiArgs),
+    Quotes(crate::quotes::Args),
     #[command(about = "Show overnight savings account summary")]
     Overnight(OvernightArgs),
     #[command(about = "Read personal Fixed-Term savings accounts")]
     FixedTerm(FixedTermArgs),
+    #[command(about = "Read Wealth portfolios and current valuation")]
+    Wealth(crate::wealth::WealthArgs),
     #[command(about = "Broker commands")]
     Broker(BrokerArgs),
     #[command(about = "List CLI capabilities")]
@@ -62,35 +70,6 @@ pub struct LogoutArgs {
 
 #[derive(Debug, Args)]
 pub struct WhoamiArgs {
-    #[arg(long, help = "Print compact JSON")]
-    pub json: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct FixedTermArgs {
-    #[command(subcommand)]
-    pub command: FixedTermCommand,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum FixedTermCommand {
-    #[command(about = "List supported personal Fixed-Term accounts")]
-    List(FixedTermListArgs),
-    #[command(about = "Show a personal Fixed-Term account, including its auto-renewal setting")]
-    Details(FixedTermDetailsArgs),
-}
-
-#[derive(Debug, Args)]
-pub struct FixedTermListArgs {
-    #[arg(long, help = "Print compact JSON")]
-    pub json: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct FixedTermDetailsArgs {
-    #[arg(long, value_parser = non_empty_trimmed_value, help = "Account id returned by fixed-term list")]
-    pub fixed_term_account_id: String,
-
     #[arg(long, help = "Print compact JSON")]
     pub json: bool,
 }
@@ -186,6 +165,8 @@ pub enum BrokerCommand {
     Derivatives(BrokerDerivativesArgs),
     #[command(about = "Get historical chart data for a portfolio or security")]
     Chart(BrokerChartArgs),
+    #[command(about = "Get calendar-period performance for a security ISIN")]
+    PerformanceMatrix(crate::broker::performance_matrix::MatrixArgs),
     #[command(about = "Get OHLC candlestick data for a security ISIN")]
     Candlesticks(BrokerCandlesticksArgs),
     #[command(about = "Get the current quote for a security ISIN")]
@@ -385,6 +366,8 @@ pub enum BrokerPortfolioGroupsCommand {
     Create(BrokerPortfolioGroupsCreateArgs),
     #[command(about = "Update a broker portfolio group's name or description")]
     Update(BrokerPortfolioGroupsUpdateArgs),
+    #[command(about = "Reorder all broker portfolio groups")]
+    Reorder(BrokerPortfolioGroupsReorderArgs),
     #[command(about = "Delete a broker portfolio group")]
     Delete(BrokerPortfolioGroupsDeleteArgs),
     #[command(about = "Assign holdings to a broker portfolio group")]
@@ -429,6 +412,23 @@ pub struct BrokerPortfolioGroupsUpdateArgs {
         conflicts_with = "description"
     )]
     pub clear_description: bool,
+
+    #[arg(long, help = "Portfolio id override")]
+    pub portfolio_id: Option<String>,
+
+    #[arg(long, help = "Print compact JSON")]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BrokerPortfolioGroupsReorderArgs {
+    #[arg(
+        long,
+        required = true,
+        value_delimiter = ',',
+        help = "All portfolio group ids in the desired order (comma-separated)"
+    )]
+    pub group_ids: Vec<String>,
 
     #[arg(long, help = "Portfolio id override")]
     pub portfolio_id: Option<String>,
@@ -1135,7 +1135,7 @@ pub enum BrokerTradeCommand {
     Sell(BrokerTradeSellArgs),
     #[command(
         about = "Cancel a pending broker order",
-        after_help = "Note:\n  The order ID returned by sc broker trade buy or sc broker trade sell\n  is the same transaction ID shown as id in sc broker transactions."
+        after_help = format!("Note:\n  The order ID returned by {EXECUTABLE_NAME} broker trade buy or {EXECUTABLE_NAME} broker trade sell\n  is the same transaction ID shown as id in {EXECUTABLE_NAME} broker transactions.")
     )]
     Cancel(BrokerTradeCancelArgs),
 }
@@ -1260,7 +1260,7 @@ pub struct BrokerTradeSellArgs {
 pub struct BrokerTradeCancelArgs {
     #[arg(
         long,
-        help = "Order ID returned by trade placement; same transaction ID shown as id in sc broker transactions"
+        help = format!("Order ID returned by trade placement; same transaction ID shown as id in {EXECUTABLE_NAME} broker transactions")
     )]
     pub order_id: String,
 
@@ -1705,6 +1705,24 @@ mod tests {
             "US0378331005",
         ]);
 
+        let reorder = Cli::parse_from([
+            "sc",
+            "broker",
+            "portfolio-groups",
+            "reorder",
+            "--group-ids",
+            "Group-C, group-a ,group-b",
+        ]);
+        match reorder.command {
+            Commands::Broker(BrokerArgs {
+                command:
+                    BrokerCommand::PortfolioGroups(BrokerPortfolioGroupsArgs {
+                        command: Some(BrokerPortfolioGroupsCommand::Reorder(args)),
+                        ..
+                    }),
+            }) => assert_eq!(args.group_ids, ["Group-C", " group-a ", "group-b"]),
+            _ => panic!("broker portfolio-groups reorder should parse"),
+        }
         assert!(matches!(
             create.command,
             Commands::Broker(BrokerArgs {

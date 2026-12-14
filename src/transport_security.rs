@@ -60,7 +60,7 @@ pub fn build_update_check_client() -> Result<Client> {
     .context("Failed to build update-check HTTP client")
 }
 
-fn configure_client_builder(builder: ClientBuilder) -> ClientBuilder {
+pub(crate) fn configure_client_builder(builder: ClientBuilder) -> ClientBuilder {
     #[cfg(not(test))]
     {
         builder.https_only(true)
@@ -74,18 +74,14 @@ fn configure_client_builder(builder: ClientBuilder) -> ClientBuilder {
 }
 
 fn is_allowed_transport_scheme(url: &Url) -> bool {
-    if url.scheme() == "https" {
-        return true;
-    }
-
     #[cfg(test)]
     {
-        is_loopback_http_for_tests(url)
+        url.scheme() == "https" || is_loopback_http_for_tests(url)
     }
 
     #[cfg(not(test))]
     {
-        false
+        url.scheme() == "https"
     }
 }
 

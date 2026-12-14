@@ -1,8 +1,7 @@
-use scalable_cli::{human_error_message, run};
+use scalable_cli::{print_human_error, run};
 
 fn main() {
     if let Err(err) = run() {
-        eprintln!("Error: {}", human_error_message(&err));
-        std::process::exit(1);
+        std::process::exit(print_human_error(&err));
     }
 }

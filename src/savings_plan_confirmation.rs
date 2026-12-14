@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{config_dir_path, set_private_file_permissions, write_private_file_atomic};
 use crate::payload_fingerprint::checksum_for_payload;
+use crate::platform::EXECUTABLE_NAME;
 
 const CONFIRMATION_FILE_NAME: &str = "savings_plan_confirmation.json";
 const STORE_LOCK_FILE_NAME: &str = "savings_plan_confirmation.lock";
@@ -82,7 +83,7 @@ pub(crate) fn store_pending(confirmation: SavingsPlanConfirmation) -> Result<()>
     match store.state {
         Some(ConfirmationState::Unknown(_)) | Some(ConfirmationState::SubmissionStarted(_)) => {
             bail!(
-                "SAVINGS_PLAN_SUBMISSION_UNKNOWN: inspect `sc broker savings-plans` for the matching account and portfolio before creating a new preview"
+                "SAVINGS_PLAN_SUBMISSION_UNKNOWN: inspect `{EXECUTABLE_NAME} broker savings-plans` for the matching account and portfolio before creating a new preview"
             );
         }
         Some(ConfirmationState::Pending(_)) | Some(ConfirmationState::Consumed(_)) | None => {}
@@ -98,7 +99,7 @@ pub(crate) fn assert_preview_allowed() -> Result<()> {
     match store.state {
         Some(ConfirmationState::Unknown(_)) | Some(ConfirmationState::SubmissionStarted(_)) => {
             bail!(
-                "SAVINGS_PLAN_SUBMISSION_UNKNOWN: inspect `sc broker savings-plans` for the matching account and portfolio before creating a new preview"
+                "SAVINGS_PLAN_SUBMISSION_UNKNOWN: inspect `{EXECUTABLE_NAME} broker savings-plans` for the matching account and portfolio before creating a new preview"
             );
         }
         Some(ConfirmationState::Pending(_)) | Some(ConfirmationState::Consumed(_)) | None => Ok(()),
@@ -138,11 +139,11 @@ pub(crate) fn load_pending(
             if started.confirmation_id == confirmation_id =>
         {
             bail!(
-                "SAVINGS_PLAN_SUBMISSION_UNKNOWN: submission for confirmation id '{confirmation_id}' has already started; inspect `sc broker savings-plans` before any new preview"
+                "SAVINGS_PLAN_SUBMISSION_UNKNOWN: submission for confirmation id '{confirmation_id}' has already started; inspect `{EXECUTABLE_NAME} broker savings-plans` before any new preview"
             );
         }
         Some(ConfirmationState::Unknown(_)) => bail!(
-            "SAVINGS_PLAN_SUBMISSION_UNKNOWN: inspect `sc broker savings-plans` for the matching account and portfolio before creating a new preview"
+            "SAVINGS_PLAN_SUBMISSION_UNKNOWN: inspect `{EXECUTABLE_NAME} broker savings-plans` for the matching account and portfolio before creating a new preview"
         ),
         Some(ConfirmationState::Consumed(_))
         | Some(ConfirmationState::SubmissionStarted(_))
@@ -163,13 +164,13 @@ pub(crate) fn start_submission(
     let Some(guard) = SubmissionGuard::try_acquire(&confirmation_id)? else {
         mark_started_as_unknown(&confirmation_id, now_epoch)?;
         bail!(
-            "SAVINGS_PLAN_SUBMISSION_UNKNOWN: another process may be submitting confirmation id '{confirmation_id}'; inspect `sc broker savings-plans`"
+            "SAVINGS_PLAN_SUBMISSION_UNKNOWN: another process may be submitting confirmation id '{confirmation_id}'; inspect `{EXECUTABLE_NAME} broker savings-plans`"
         );
     };
     let Some(active_guard) = ActiveSubmissionGuard::try_acquire()? else {
         mark_started_as_unknown(&confirmation_id, now_epoch)?;
         bail!(
-            "SAVINGS_PLAN_SUBMISSION_UNKNOWN: another savings-plan submission may still be active; inspect `sc broker savings-plans`"
+            "SAVINGS_PLAN_SUBMISSION_UNKNOWN: another savings-plan submission may still be active; inspect `{EXECUTABLE_NAME} broker savings-plans`"
         );
     };
 
@@ -601,7 +602,24 @@ fn lock_file(file: &File, nonblocking: bool) -> Result<bool> {
     Err(error).context("flock LOCK_EX failed")
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn lock_file(file: &File, nonblocking: bool) -> Result<bool> {
+    if nonblocking {
+        match file.try_lock() {
+            Ok(()) => Ok(true),
+            Err(fs::TryLockError::WouldBlock) => Ok(false),
+            Err(fs::TryLockError::Error(err)) => {
+                Err(err).context("Windows exclusive confirmation lock failed")
+            }
+        }
+    } else {
+        file.lock()
+            .context("Windows exclusive confirmation lock failed")?;
+        Ok(true)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn lock_file(_file: &File, _nonblocking: bool) -> Result<bool> {
     bail!("SAVINGS_PLAN_SUBMISSION_UNKNOWN: advisory file locks are unavailable on this platform")
 }
@@ -685,6 +703,49 @@ mod tests {
         assert!(load_pending("scsp1_first", 101).is_err());
         let loaded = load_pending("scsp1_second", 101).expect("load second");
         assert_eq!(loaded.isin, "US0378331005");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn confirmation_locks_exclude_other_processes_and_release_on_drop() {
+        let (temp, _guard) = setup();
+        let path = temp.path().join("test.lock");
+        let held = open_lock_file(&path).expect("open lock");
+        assert!(lock_file(&held, false).expect("blocking lock"));
+        let probe = |expected: &str| {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "savings_plan_confirmation::tests::probe_confirmation_lock_in_child",
+                ])
+                .env("SC_TEST_LOCK_PATH", &path)
+                .env("SC_TEST_LOCK_EXPECTED", expected)
+                .output()
+                .expect("run lock probe");
+            assert!(
+                output.status.success(),
+                "lock probe failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        probe("locked");
+        drop(held);
+        probe("available");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    #[ignore = "runs only in the isolated file-lock child process"]
+    fn probe_confirmation_lock_in_child() {
+        let path = std::env::var_os("SC_TEST_LOCK_PATH").expect("lock path");
+        let expected = std::env::var("SC_TEST_LOCK_EXPECTED").expect("expected lock state");
+        let file = open_lock_file(Path::new(&path)).expect("open lock");
+        assert_eq!(
+            lock_file(&file, true).expect("nonblocking lock"),
+            expected == "available"
+        );
     }
 
     #[test]

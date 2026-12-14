@@ -1,15 +1,22 @@
 use anyhow::{Result, bail};
 
 use crate::config::{EnvConfig, TargetEnv};
-use crate::dpop::DpopRuntimeOptions;
 use crate::graphql::GraphqlAccessContext;
+use crate::identity::session_refresh::refresh_loaded_session_if_needed;
+use crate::platform::EXECUTABLE_NAME;
+use crate::platform::dpop::DpopRuntimeOptions;
 use crate::session::{Session, SessionManager};
-use crate::session_refresh::refresh_loaded_session_if_needed;
 use crate::transport_security::validate_env_transport_security;
 
 pub(crate) struct LoadedActiveSession {
     pub(crate) session: Session,
     pub(crate) access_context: GraphqlAccessContext,
+}
+
+pub(crate) fn resolve_active_env(session_manager: &SessionManager) -> Result<TargetEnv> {
+    let stored = session_manager.load_required_active()?;
+    crate::channel::require_current_channel(stored.env)?;
+    Ok(stored.env)
 }
 
 pub(crate) fn load_active_session(
@@ -22,7 +29,7 @@ pub(crate) fn load_active_session(
     let stored = session_manager.load_required_active()?;
     if stored.env != env {
         bail!(
-            "Stored session belongs to {}, not {env}. Run 'sc login' to replace it.",
+            "Stored session belongs to {}, not {env}. Run '{EXECUTABLE_NAME} login' to replace it.",
             stored.env
         );
     }

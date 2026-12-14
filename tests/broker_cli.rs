@@ -1,6 +1,6 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
-use scalable_cli::dpop::DpopKeyMaterial;
+use scalable_cli::platform::dpop::DpopKeyMaterial;
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs;
@@ -96,7 +96,6 @@ fn write_test_session_with_options(
             "session": {
                 "access_token": access_token,
                 "refresh_token": null,
-                "id_token": null,
                 "expires_at": 9_999_999_999_i64,
                 "person_id": "p-1",
                 "source": "device_code"
@@ -163,7 +162,14 @@ fn assert_json_no_session(args: &[&str], command: &str) {
     assert_eq!(envelope["error"]["code"], json!("no_session"));
     assert_eq!(
         envelope["hints"],
-        json!(["Run 'sc login' first to create a session."])
+        json!([format!(
+            "Run '{} login' first to create a session.",
+            if cfg!(target_os = "windows") {
+                "scalable-cli.exe"
+            } else {
+                "sc"
+            }
+        )])
     );
 }
 
@@ -1915,4 +1921,39 @@ fn portfolio_chart_blank_id_and_isin_fail_before_session_resolution() {
         assert_eq!(envelope["error"]["code"], "broker_input_invalid");
         assert!(output.get_output().stderr.is_empty());
     }
+}
+
+#[test]
+fn performance_matrix_cli_resolves_filtered_and_unfiltered_reads() {
+    let base = [
+        "broker",
+        "performance-matrix",
+        "--isin",
+        "us0378331005",
+        "--json",
+    ];
+    assert_json_no_session(&base, "broker.performance-matrix");
+    let mut filtered = base.to_vec();
+    filtered.extend(["--quote-source", "gettex", "--granularity", "quarterly"]);
+    assert_json_no_session(&filtered, "broker.performance-matrix");
+}
+
+#[test]
+fn performance_matrix_checks_isin_before_authentication() {
+    let (_tmp, config_dir) = temp_config_dir();
+    let assert = sc_command()
+        .env("SC_CONFIG_DIR", config_dir)
+        .args([
+            "broker",
+            "performance-matrix",
+            "--isin",
+            "US0378331006",
+            "--json",
+        ])
+        .assert()
+        .failure()
+        .code(10);
+    let envelope: Value = serde_json::from_slice(&assert.get_output().stdout).unwrap();
+    assert_eq!(envelope["command"], "broker.performance-matrix");
+    assert_eq!(envelope["error"]["code"], "broker_input_invalid");
 }

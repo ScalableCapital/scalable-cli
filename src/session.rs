@@ -9,6 +9,8 @@ use crate::config::{
     AppConfig, SessionBackendPreference, TargetEnv, config_dir_path, config_file_display_path,
     ensure_private_dir, write_private_file_atomic,
 };
+use crate::platform::EXECUTABLE_NAME;
+use crate::platform::state_lock::acquire as acquire_session_lock;
 
 mod keyring_provider;
 
@@ -21,6 +23,22 @@ const SESSION_REFRESH_LOCK_FILENAME: &str = "session-refresh.lock";
 
 pub const SECRET_STORAGE_UNAVAILABLE_PREFIX: &str =
     "OS secret storage (keyring/Secret Service) is unavailable.";
+
+#[cfg(target_os = "windows")]
+const FILE_STORAGE_CONFIG: &str =
+    "[auth]\nsession_backend = \"file\"\nsigning_key_backend = \"file\"";
+#[cfg(not(target_os = "windows"))]
+const FILE_STORAGE_CONFIG: &str = "[auth]\nsession_backend = \"file\"";
+
+pub(crate) fn file_storage_hint(location: &str) -> String {
+    #[cfg(target_os = "windows")]
+    let settings = "`session_backend = \"file\"` and `signing_key_backend = \"file\"`";
+    #[cfg(not(target_os = "windows"))]
+    let settings = "`session_backend = \"file\"`";
+    format!(
+        "Set {settings} under `[auth]` in {location}, then run '{EXECUTABLE_NAME} login' again."
+    )
+}
 
 #[derive(Debug)]
 pub enum SessionStorageError {
@@ -47,9 +65,10 @@ impl Display for SessionStorageError {
                     .as_ref()
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|| "your scalable-cli config.toml".to_string());
+                let hint = file_storage_hint(&location);
                 write!(
                     f,
-                    "{SECRET_STORAGE_UNAVAILABLE_PREFIX} Store the session in a local file instead: add `session_backend = \"file\"` under `[auth]` in {location}, then run 'sc login' again.\n\n[auth]\nsession_backend = \"file\""
+                    "{SECRET_STORAGE_UNAVAILABLE_PREFIX} {hint}\n\n{FILE_STORAGE_CONFIG}"
                 )
             }
         }
@@ -64,7 +83,11 @@ impl std::error::Error for SessionStorageError {
     }
 }
 
-pub(crate) const SESSION_CHANGED_RECOVERY: &str = "Verify the active identity with 'sc whoami' and check the intended portfolio before rerunning the command.";
+pub(crate) fn session_changed_recovery() -> String {
+    format!(
+        "Verify the active identity with '{EXECUTABLE_NAME} whoami' and check the intended portfolio before rerunning the command."
+    )
+}
 
 #[derive(Debug)]
 pub(crate) struct SessionChanged;
@@ -73,7 +96,8 @@ impl Display for SessionChanged {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Active session changed to a different identity or session mode. {SESSION_CHANGED_RECOVERY}"
+            "Active session changed to a different identity or session mode. {}",
+            session_changed_recovery()
         )
     }
 }
@@ -96,7 +120,6 @@ pub enum SessionMode {
 pub struct Session {
     pub access_token: String,
     pub refresh_token: Option<String>,
-    pub id_token: Option<String>,
     pub expires_at: Option<i64>,
     pub person_id: String,
     pub source: LoginSource,
@@ -130,39 +153,71 @@ pub trait SecretStore {
 #[derive(Default)]
 pub struct KeyringStore;
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn validate_windows_secret_size(value: &str) -> keyring_core::Result<()> {
+    if value.len() > 2_560 {
+        return Err(keyring_core::Error::Invalid(
+            "credential size".to_string(),
+            format!(
+                "Windows Credential Manager accepts at most 2560 bytes per entry; this record needs {} bytes. Run login again, or explicitly configure file storage and log in again. No plaintext fallback was used",
+                value.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl KeyringStore {
+    fn with_entry<T>(
+        &self,
+        key: &str,
+        action: impl FnOnce(&keyring_core::Entry) -> keyring_core::Result<T>,
+    ) -> Result<T> {
+        // The released Windows provider does not serialize Credential Manager
+        // calls. Share this lock across session and signing-key operations.
+        #[cfg(target_os = "windows")]
+        let _lock = acquire_session_lock("credentials.lock", "credential storage")?;
+        let entry = keyring_entry(key)?;
+        action(&entry).map_err(map_keyring_error)
+    }
+
     fn validate_available(&self) -> Result<()> {
-        let entry = keyring_entry(KEYRING_PROBE_KEY)?;
-        match entry.get_password() {
-            Ok(_) | Err(keyring_core::Error::NoEntry) => Ok(()),
-            Err(err) => Err(map_keyring_error(err)),
-        }
+        self.get(KEYRING_PROBE_KEY).map(|_| ())
     }
 }
 
 impl SecretStore for KeyringStore {
     fn get(&self, key: &str) -> Result<Option<String>> {
-        let entry = keyring_entry(key)?;
-        match entry.get_password() {
-            Ok(value) => Ok(Some(value)),
-            Err(keyring_core::Error::NoEntry) => Ok(None),
-            Err(err) => Err(map_keyring_error(err)),
-        }
+        self.with_entry(key, |entry| {
+            #[cfg(target_os = "windows")]
+            let value = keyring_provider::get_utf8_secret(entry);
+            #[cfg(not(target_os = "windows"))]
+            let value = entry.get_password();
+            match value {
+                Ok(value) => Ok(Some(value)),
+                Err(keyring_core::Error::NoEntry) => Ok(None),
+                Err(err) => Err(err),
+            }
+        })
     }
 
     fn set(&self, key: &str, value: &str) -> Result<()> {
-        let entry = keyring_entry(key)?;
-        entry.set_password(value).map_err(map_keyring_error)?;
-        Ok(())
+        self.with_entry(key, |entry| {
+            #[cfg(target_os = "windows")]
+            {
+                keyring_provider::set_utf8_secret(entry, value)
+            }
+            #[cfg(not(target_os = "windows"))]
+            entry.set_password(value)
+        })
     }
 
     fn delete(&self, key: &str) -> Result<()> {
-        let entry = keyring_entry(key)?;
-        match entry.delete_credential() {
+        self.with_entry(key, |entry| match entry.delete_credential() {
             Ok(()) => Ok(()),
             Err(keyring_core::Error::NoEntry) => Ok(()),
-            Err(err) => Err(map_keyring_error(err)),
-        }
+            Err(err) => Err(err),
+        })
     }
 }
 
@@ -405,7 +460,7 @@ impl<S: SecretStore> SessionManager<S> {
 
     pub fn load_required_active(&self) -> Result<StoredSession> {
         self.load_active()?
-            .context("No active session. Run 'sc login'.")
+            .with_context(|| format!("No active session. Run '{EXECUTABLE_NAME} login'."))
     }
 }
 
@@ -452,44 +507,6 @@ impl SessionRefreshLock {
             file: acquire_session_lock(SESSION_REFRESH_LOCK_FILENAME, "session refresh")?,
         })
     }
-}
-
-fn acquire_session_lock(filename: &str, label: &str) -> Result<fs::File> {
-    let path = config_dir_path()?.join(filename);
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .with_context(|| format!("Failed opening {label} lock {}", path.display()))?;
-    lock_file_exclusive(&file)
-        .with_context(|| format!("Failed locking {label} {}", path.display()))?;
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn lock_file_exclusive(file: &fs::File) -> Result<()> {
-    use std::os::fd::AsRawFd;
-
-    loop {
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc == 0 {
-            return Ok(());
-        }
-
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-
-        return Err(err).context("flock LOCK_EX failed");
-    }
-}
-
-#[cfg(not(unix))]
-fn lock_file_exclusive(_file: &fs::File) -> Result<()> {
-    Ok(())
 }
 
 fn keyring_entry(user: &str) -> Result<keyring_core::Entry> {
@@ -570,7 +587,6 @@ mod tests {
         Session {
             access_token: "access".to_string(),
             refresh_token: Some("refresh".to_string()),
-            id_token: Some("id".to_string()),
             expires_at: Some(1),
             person_id: "person".to_string(),
             source: LoginSource::DeviceCode,
@@ -676,6 +692,12 @@ mod tests {
         assert_eq!(loaded.as_deref(), Some("{\"a\":1}"));
         assert!(tmp.path().join(SESSION_FILENAME).exists());
 
+        store.set(SESSION_ACCOUNT, "{\"a\":2}").expect("replace");
+        assert_eq!(
+            store.get(SESSION_ACCOUNT).unwrap().as_deref(),
+            Some("{\"a\":2}")
+        );
+
         store.delete(SESSION_ACCOUNT).expect("delete");
         assert!(
             store
@@ -685,12 +707,63 @@ mod tests {
         );
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn session_locks_exclude_other_processes_and_release_on_drop() {
+        let _lock = crate::lock_test_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _config = EnvGuard::set("SC_CONFIG_DIR", temp.path().to_str().expect("temp path"));
+        for filename in [ACTIVE_SESSION_LOCK_FILENAME, SESSION_REFRESH_LOCK_FILENAME] {
+            let held = acquire_session_lock(filename, "test session").expect("acquire lock");
+            let probe = |expected: &str| {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "session::tests::probe_session_lock_in_child",
+                    ])
+                    .env("SC_TEST_LOCK_PATH", temp.path().join(filename))
+                    .env("SC_TEST_LOCK_EXPECTED", expected)
+                    .output()
+                    .expect("run lock probe");
+                assert!(
+                    output.status.success(),
+                    "lock probe failed: {}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            probe("locked");
+            drop(held);
+            probe("available");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    #[ignore = "runs only in the isolated file-lock child process"]
+    fn probe_session_lock_in_child() {
+        let path = std::env::var_os("SC_TEST_LOCK_PATH").expect("lock path");
+        let expected = std::env::var("SC_TEST_LOCK_EXPECTED").expect("expected lock state");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("open lock");
+        match file.try_lock() {
+            Ok(()) => assert_eq!(expected, "available"),
+            Err(fs::TryLockError::WouldBlock) => assert_eq!(expected, "locked"),
+            Err(fs::TryLockError::Error(err)) => panic!("probe failed: {err}"),
+        }
+    }
+
     #[test]
     fn default_session_dir_uses_config_dir_path() {
         let _lock = crate::lock_test_env();
-        let _guard = EnvGuard::set("SC_CONFIG_DIR", "/tmp/sc-custom");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::set("SC_CONFIG_DIR", temp.path().to_str().expect("temp path"));
         let dir = default_session_dir().expect("resolve dir");
-        assert_eq!(dir, PathBuf::from("/tmp/sc-custom"));
+        assert_eq!(dir, temp.path());
     }
 
     #[test]
@@ -768,7 +841,10 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(err.to_string().contains("session_backend = \"file\""));
         #[cfg(target_os = "linux")]
-        assert!(err.to_string().contains("sc login"));
+        assert!(
+            err.to_string()
+                .contains(&format!("{EXECUTABLE_NAME} login"))
+        );
         #[cfg(target_os = "linux")]
         assert!(err.downcast_ref::<SessionStorageError>().is_some());
 
@@ -789,6 +865,8 @@ mod tests {
                 .starts_with(SECRET_STORAGE_UNAVAILABLE_PREFIX)
         );
         assert!(err.downcast_ref::<SessionStorageError>().is_some());
+        #[cfg(target_os = "windows")]
+        assert!(err.to_string().contains("signing_key_backend = \"file\""));
     }
 
     #[test]

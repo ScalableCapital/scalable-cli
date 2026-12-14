@@ -568,6 +568,11 @@ fn project_broker_quote_response_maps_quote_fields() {
                         },
                         "performancesByTimeframe": [
                             {
+                                "timeframe": "SINCE_BUY",
+                                "performance": 0.15,
+                                "simpleAbsoluteReturn": 30.0
+                            },
+                            {
                                 "timeframe": "ONE_WEEK",
                                 "performance": 0.02,
                                 "simpleAbsoluteReturn": 4.0
@@ -598,6 +603,12 @@ fn project_broker_quote_response_maps_quote_fields() {
     assert_eq!(projected["quote_performance_date"], "2026-03-11");
     assert_eq!(projected["quote_performances"][0]["timeframe"], "ONE_DAY");
     assert_eq!(projected["quote_performances"][1]["timeframe"], "ONE_WEEK");
+    assert_eq!(
+        projected["quote_performances"][2],
+        json!({
+            "timeframe": "SINCE_BUY", "performance": 0.15, "simple_absolute_return": 30.0
+        })
+    );
 }
 
 #[test]
@@ -977,153 +988,6 @@ fn project_broker_remove_savings_plan_response_requires_non_empty_id() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("removeSavingsPlan.id"));
-}
-
-#[test]
-fn project_broker_transactions_maps_variants_and_preserves_order() {
-    let input = broker_input(false);
-    let response = json!({
-        "account": {
-            "brokerPortfolio": {
-                "moreTransactions": {
-                    "cursor": "next-cursor",
-                    "total": 3,
-                    "transactions": [
-                        {
-                            "__typename": "BrokerCashTransactionSummary",
-                            "id": "tx-1",
-                            "currency": "EUR",
-                            "type": "CASH_TRANSACTION",
-                            "status": "SETTLED",
-                            "isCancellation": false,
-                            "lastEventDateTime": {"time":"2026-03-10T10:00:00Z"},
-                            "description": "Deposit",
-                            "custodian": "BAADER_BANK",
-                            "relatedIsin": null,
-                            "cashTransactionType": "DEPOSIT",
-                            "amount": "100"
-                        },
-                        {
-                            "__typename": "BrokerSecurityTransactionSummary",
-                            "id": "tx-2",
-                            "currency": "EUR",
-                            "type": "SECURITY_TRANSACTION",
-                            "status": "FILLED",
-                            "isCancellation": false,
-                            "lastEventDateTime": {"time":"2026-03-09T10:00:00Z"},
-                            "description": "Buy",
-                            "custodian": "BAADER_BANK",
-                            "isin": "US0378331005",
-                            "securityTransactionType": "SINGLE",
-                            "quantity": "1.23",
-                            "amount": "200",
-                            "side": "BUY",
-                            "limitPrice": null,
-                            "stopPrice": null
-                        },
-                        {
-                            "__typename": "FutureTransactionSummary",
-                            "id": "tx-3",
-                            "currency": "EUR",
-                            "type": "CASH_TRANSACTION",
-                            "status": "CREATED",
-                            "isCancellation": false,
-                            "lastEventDateTime": null,
-                            "description": "Unknown variant",
-                            "custodian": null
-                        }
-                    ]
-                }
-            }
-        }
-    });
-
-    let projected = project_broker_transactions_response(&input, &response).expect("project");
-    assert_eq!(projected["cursor"], "next-cursor");
-    assert_eq!(projected["total"], 3);
-    assert_eq!(projected["count"], 3);
-    assert_eq!(projected["items"][0]["id"], "tx-1");
-    assert_eq!(projected["items"][0]["cash_transaction_type"], "DEPOSIT");
-    assert_eq!(projected["items"][1]["id"], "tx-2");
-    assert_eq!(projected["items"][1]["security_transaction_type"], "SINGLE");
-    assert_eq!(projected["items"][2]["id"], "tx-3");
-    assert_eq!(projected["items"][2]["unknown_summary_type"], true);
-    assert_eq!(projected["crypto"]["count"], 0);
-    assert_eq!(projected["crypto"]["items"], json!([]));
-}
-
-#[test]
-fn project_broker_transactions_maps_crypto_activity_and_pagination() {
-    let input = broker_input(false);
-    let response = json!({
-        "account": {
-            "brokerPortfolio": {
-                "moreTransactions": {"cursor": null, "total": 0, "transactions": []},
-                "crypto": {
-                    "moreTransactions": {
-                        "cursor": "crypto-next",
-                        "total": 2,
-                        "transactions": [
-                            {
-                                "__typename": "CryptoSecurityTransactionSummary",
-                                "id": "crypto-1",
-                                "currency": "EUR",
-                                "type": "SECURITY_TRANSACTION",
-                                "status": "FILLED",
-                                "lastEventDateTime": {"time": "2026-03-11T10:00:00Z"},
-                                "description": "Bitcoin buy",
-                                "ticker": "BTC",
-                                "securityTransactionType": "BUY",
-                                "coinQuantity": "0.01",
-                                "quantity": "1",
-                                "amount": "500",
-                                "side": "BUY"
-                            },
-                            {
-                                "__typename": "CryptoNonTradeSecurityTransactionSummary",
-                                "id": "crypto-2",
-                                "currency": "EUR",
-                                "type": "NON_TRADE_SECURITY_TRANSACTION",
-                                "status": "SETTLED",
-                                "lastEventDateTime": "2026-03-10T10:00:00Z",
-                                "description": "Crypto transfer",
-                                "nonTradeSecurityTransactionType": "TRANSFER_IN",
-                                "coinQuantity": "0.02",
-                                "quantity": "2",
-                                "amount": "1000"
-                            }
-                        ]
-                    }
-                }
-            }
-        }
-    });
-
-    let projected = project_broker_transactions_response(&input, &response).expect("project");
-    assert_eq!(projected["crypto"]["cursor"], "crypto-next");
-    assert_eq!(projected["crypto"]["total"], 2);
-    assert_eq!(projected["crypto"]["count"], 2);
-    assert_eq!(projected["crypto"]["items"][0]["ticker"], "BTC");
-    assert_eq!(projected["crypto"]["items"][0]["transaction_type"], "BUY");
-    assert_eq!(projected["crypto"]["items"][0]["coin_quantity"], "0.01");
-    assert_eq!(projected["crypto"]["items"][0]["quantity"], "1");
-    assert_eq!(projected["crypto"]["items"][0]["status"], "FILLED");
-    assert_eq!(projected["crypto"]["items"][0]["amount"], "500");
-    assert_eq!(
-        projected["crypto"]["items"][0]["last_event_datetime"],
-        "2026-03-11T10:00:00Z"
-    );
-    assert_eq!(
-        projected["crypto"]["items"][1]["transaction_type"],
-        "TRANSFER_IN"
-    );
-    assert_eq!(projected["crypto"]["items"][1]["quantity"], "2");
-    assert_eq!(projected["crypto"]["items"][1]["status"], "SETTLED");
-    assert_eq!(projected["crypto"]["items"][1]["amount"], "1000");
-    assert_eq!(
-        projected["crypto"]["items"][1]["last_event_datetime"],
-        "2026-03-10T10:00:00Z"
-    );
 }
 
 #[test]

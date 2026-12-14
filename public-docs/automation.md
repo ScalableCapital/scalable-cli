@@ -31,16 +31,28 @@ Disabling CLI access in your Scalable web profile terminates the session.
 [Local read-only mode](configuration.md#local-read-only-mode) does not change
 these limits or restrict backend token permissions.
 
-If the rotated refresh token is already durable, temporary issuer-verification
-failures or failures saving the final verified session (including keyring errors)
-return `refresh_retryable` in JSON output with exit
-code `30`. Retry the same command; sign in again only when the CLI reports that
-login is required.
+If the initial token-exchange connection fails (for example, DNS resolution or
+a refused connection), the CLI preserves the stored session and returns
+`refresh_retryable` in JSON output with exit code `30`. Retry the same command
+when connectivity returns.
+
+The same retryable outcome applies when a rotated refresh token is already
+durable and issuer verification or saving the final verified session fails
+temporarily (including keyring errors).
+
+A disconnect or timeout after the token request may have reached the issuer,
+an HTTP error response (including `429` or `5xx`), or an unusable token response
+still requires login. The issuer may already have rotated the refresh token;
+the CLI cannot safely assume that replaying the stored token is accepted.
+Refresh requests do not follow redirects or replay automatically, apart from
+the existing single DPoP nonce challenge retry. Failures after that challenge
+retain the conservative login requirement. A definitive `invalid_grant` also
+requires login.
 
 ## Rate limits
 
 Commands that call Scalable services are subject to rate limits. Limits can
-differ by operation and change over time; fixed thresholds are not published.
+differ by operation and change over time. Fixed thresholds are not published.
 
 In JSON output, `rate_limited` identifies a rate-limit error. Wait before
 retrying and respect any retry delay included in the error message. The CLI

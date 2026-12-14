@@ -70,6 +70,14 @@ mutation BrokerUpdatePortfolioGroup($portfolioId: ID!, $input: ModifyPortfolioGr
 }
 "#;
 
+pub(crate) const BROKER_REORDER_PORTFOLIO_GROUPS_MUTATION: &str = r#"
+mutation BrokerReorderPortfolioGroups($portfolioId: ID!, $input: ModifyPortfolioGroupsOrderInput!) {
+  modifyPortfolioGroupsOrder(portfolioId: $portfolioId, input: $input) {
+    id
+  }
+}
+"#;
+
 pub(crate) const BROKER_DELETE_PORTFOLIO_GROUP_MUTATION: &str = r#"
 mutation BrokerDeletePortfolioGroup($portfolioId: ID!, $input: DeletePortfolioGroupInput!) {
   deletePortfolioGroup(portfolioId: $portfolioId, input: $input) {
@@ -133,6 +141,16 @@ pub(crate) fn broker_update_portfolio_group_variables(
     })
 }
 
+pub(crate) fn broker_reorder_portfolio_groups_variables(
+    portfolio_id: &str,
+    group_ids: &[String],
+) -> Value {
+    json!({
+        "portfolioId": portfolio_id,
+        "input": {"itemsOrder": group_ids},
+    })
+}
+
 pub(crate) fn broker_delete_portfolio_group_variables(portfolio_id: &str, group_id: &str) -> Value {
     json!({
         "portfolioId": portfolio_id,
@@ -184,10 +202,11 @@ mod tests {
     use super::{
         BROKER_ASSIGN_PORTFOLIO_GROUP_ITEMS_MUTATION, BROKER_CREATE_PORTFOLIO_GROUP_MUTATION,
         BROKER_DELETE_PORTFOLIO_GROUP_MUTATION, BROKER_PORTFOLIO_GROUPS_QUERY,
-        BROKER_UNASSIGN_PORTFOLIO_GROUP_ITEMS_MUTATION, BROKER_UPDATE_PORTFOLIO_GROUP_MUTATION,
-        broker_assign_portfolio_group_items_variables, broker_create_portfolio_group_variables,
-        broker_delete_portfolio_group_variables, broker_portfolio_groups_variables,
-        broker_unassign_portfolio_group_items_variables, broker_update_portfolio_group_variables,
+        BROKER_REORDER_PORTFOLIO_GROUPS_MUTATION, BROKER_UNASSIGN_PORTFOLIO_GROUP_ITEMS_MUTATION,
+        BROKER_UPDATE_PORTFOLIO_GROUP_MUTATION, broker_assign_portfolio_group_items_variables,
+        broker_create_portfolio_group_variables, broker_delete_portfolio_group_variables,
+        broker_portfolio_groups_variables, broker_unassign_portfolio_group_items_variables,
+        broker_update_portfolio_group_variables,
     };
     use crate::broker_queries::BrokerInput;
 
@@ -218,6 +237,7 @@ mod tests {
             BROKER_CREATE_PORTFOLIO_GROUP_MUTATION,
             BROKER_UPDATE_PORTFOLIO_GROUP_MUTATION,
             BROKER_DELETE_PORTFOLIO_GROUP_MUTATION,
+            BROKER_REORDER_PORTFOLIO_GROUPS_MUTATION,
             BROKER_ASSIGN_PORTFOLIO_GROUP_ITEMS_MUTATION,
             BROKER_UNASSIGN_PORTFOLIO_GROUP_ITEMS_MUTATION,
         ] {

@@ -1,9 +1,11 @@
+use crate::broker::portfolios::{RESOLVE_BROKER_IDS_QUERY, personal_portfolio_ids};
 use anyhow::{Result, anyhow, bail};
 use clap::ValueEnum;
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::active_session::load_active_session;
+use crate::active_session::resolve_active_env;
 use crate::broker_context::{
     BrokerContext, context_file_path, load_context as load_broker_context,
     save_context as save_broker_context,
@@ -11,7 +13,8 @@ use crate::broker_context::{
 use crate::broker_portfolio_groups::{
     execute_broker_portfolio_groups, execute_broker_portfolio_groups_assign,
     execute_broker_portfolio_groups_create, execute_broker_portfolio_groups_delete,
-    execute_broker_portfolio_groups_unassign, execute_broker_portfolio_groups_update,
+    execute_broker_portfolio_groups_reorder, execute_broker_portfolio_groups_unassign,
+    execute_broker_portfolio_groups_update,
 };
 use crate::broker_portfolio_groups_render::{
     render_broker_portfolio_groups_mutation_text, render_broker_portfolio_groups_text,
@@ -33,9 +36,7 @@ use crate::broker_query_execution::{
     execute_broker_transactions as execute_broker_transactions_query,
     execute_broker_watchlist as execute_broker_watchlist_query,
 };
-use crate::broker_shared::{
-    RESOLVE_BROKER_IDS_QUERY, ResolvedBrokerIds, resolve_broker_ids, validated_broker_input,
-};
+use crate::broker_shared::{ResolvedBrokerIds, resolve_broker_ids, validated_broker_input};
 use crate::cli::{
     BrokerArgs, BrokerCommand, BrokerContextCommand, BrokerDerivativesCommand,
     BrokerPortfolioGroupsCommand, BrokerPriceAlertsCommand, BrokerSavingsPlansCommand,
@@ -67,8 +68,9 @@ use crate::helpers::{
     project_broker_savings_plan_ex_ante_costs_response, project_broker_watchlist_add_response,
     project_broker_watchlist_remove_response,
 };
+use crate::identity::session_refresh::execute_with_refresh_retry;
 use crate::payload_fingerprint::checksum_for_payload;
-use crate::resolve_active_env;
+use crate::platform::EXECUTABLE_NAME;
 use crate::savings_plan_confirmation::{
     SavingsPlanConfirmation, assert_preview_allowed, finalize_consumed, finalize_unknown,
     load_pending as load_savings_plan_confirmation, start_submission, store_pending,
@@ -81,7 +83,6 @@ use crate::savings_plan_presentation::{
     required_leaf_paths as savings_plan_required_leaf_paths,
 };
 use crate::session::{Session, SessionManager};
-use crate::session_refresh::execute_with_refresh_retry;
 use crate::trade_execution::{
     execute_broker_trade_buy, execute_broker_trade_cancel, execute_broker_trade_sell,
     render_trade_buy_text, render_trade_cancel_text, render_trade_sell_text,
@@ -96,7 +97,7 @@ pub(crate) fn bootstrap_broker_context_after_login(
     session_manager: &mut SessionManager,
     env: TargetEnv,
     env_cfg: &EnvConfig,
-    dpop_options: &crate::dpop::DpopRuntimeOptions,
+    dpop_options: &crate::platform::dpop::DpopRuntimeOptions,
 ) -> Result<BrokerContext> {
     let stored = session_manager.load_required_active()?;
     if stored.env != env {
@@ -117,6 +118,7 @@ pub(crate) fn bootstrap_broker_context_after_login(
         env,
         env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -139,21 +141,7 @@ pub(crate) fn bootstrap_broker_context_after_login(
             context.account_id = account_id.to_string();
         }
 
-        let mut portfolio_ids = response
-            .get("account")
-            .and_then(|v| v.get("brokerPortfolios"))
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.get("id").and_then(Value::as_str))
-                    .filter(|id| !id.is_empty())
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        portfolio_ids.sort();
-        portfolio_ids.dedup();
+        let portfolio_ids = personal_portfolio_ids(&response).unwrap_or_default();
 
         if portfolio_ids.len() == 1 {
             context.portfolio_id = portfolio_ids.into_iter().next();
@@ -177,7 +165,7 @@ fn context_account_or_session_person_id(
     let stored = session_manager.load_required_active()?;
     if stored.env != env {
         bail!(
-            "Stored session belongs to {}, not {env}. Run 'sc login' to replace it.",
+            "Stored session belongs to {}, not {env}. Run '{EXECUTABLE_NAME} login' to replace it.",
             stored.env
         );
     }
@@ -335,6 +323,16 @@ pub(crate) fn run_broker_command_human(
                         render_broker_portfolio_groups_mutation_text(&payload),
                     ))
                 }
+                Some(BrokerPortfolioGroupsCommand::Reorder(reorder_args)) => {
+                    let payload = execute_broker_portfolio_groups_reorder(
+                        reorder_args,
+                        config,
+                        session_manager,
+                    )?;
+                    Ok(HumanBrokerOutput::Text(
+                        render_broker_portfolio_groups_mutation_text(&payload),
+                    ))
+                }
                 Some(BrokerPortfolioGroupsCommand::Delete(delete_args)) => {
                     let payload = execute_broker_portfolio_groups_delete(
                         delete_args,
@@ -448,6 +446,11 @@ pub(crate) fn run_broker_command_human(
             let compact = quote_args.json;
             let payload = execute_broker_quote(quote_args, config, session_manager)?;
             Ok(HumanBrokerOutput::Json(payload, compact))
+        }
+        BrokerCommand::PerformanceMatrix(args) => {
+            let payload =
+                crate::broker::performance_matrix::execute(args, config, session_manager)?;
+            Ok(HumanBrokerOutput::Json(payload, false))
         }
         BrokerCommand::Candlesticks(args) => {
             let payload = crate::broker_candlesticks::execute(args, config, session_manager)?;
@@ -642,6 +645,9 @@ pub(crate) fn run_broker_command_machine(
                 Some(BrokerPortfolioGroupsCommand::Update(args)) => {
                     execute_broker_portfolio_groups_update(args, config, session_manager)
                 }
+                Some(BrokerPortfolioGroupsCommand::Reorder(args)) => {
+                    execute_broker_portfolio_groups_reorder(args, config, session_manager)
+                }
                 Some(BrokerPortfolioGroupsCommand::Delete(args)) => {
                     execute_broker_portfolio_groups_delete(args, config, session_manager)
                 }
@@ -698,6 +704,9 @@ pub(crate) fn run_broker_command_machine(
             }
         },
         BrokerCommand::Chart(args) => execute_broker_chart(args, config, session_manager),
+        BrokerCommand::PerformanceMatrix(args) => {
+            crate::broker::performance_matrix::execute(args, config, session_manager)
+        }
         BrokerCommand::Candlesticks(args) => {
             crate::broker_candlesticks::execute(args, config, session_manager)
         }
@@ -803,7 +812,7 @@ fn render_broker_portfolios_text(payload: &Value) -> Vec<String> {
     }
     if status == "selection_required" {
         lines.push(
-            "Select one with `sc broker context select --portfolio-id <PORTFOLIO_ID>`.".to_string(),
+            format!("Select one with `{EXECUTABLE_NAME} broker context select --portfolio-id <PORTFOLIO_ID>`."),
         );
     }
     lines
@@ -1517,6 +1526,7 @@ pub(crate) fn execute_broker_watchlist_add(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -1527,6 +1537,7 @@ pub(crate) fn execute_broker_watchlist_add(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -1569,6 +1580,7 @@ pub(crate) fn execute_broker_watchlist_remove(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -1579,6 +1591,7 @@ pub(crate) fn execute_broker_watchlist_remove(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -1669,6 +1682,7 @@ pub(crate) fn execute_broker_price_alert_add(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -1689,6 +1703,7 @@ pub(crate) fn execute_broker_price_alert_add(
             env,
             &env_cfg,
             &mut session,
+            access_context,
             dpop_options,
             |token| {
                 execute_graphql(
@@ -1719,6 +1734,7 @@ pub(crate) fn execute_broker_price_alert_add(
             env,
             &env_cfg,
             &mut session,
+            access_context,
             dpop_options,
             |token| {
                 execute_graphql(
@@ -1776,6 +1792,7 @@ pub(crate) fn execute_broker_price_alert_remove(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -1787,6 +1804,7 @@ pub(crate) fn execute_broker_price_alert_remove(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         &input,
         requested_alert_id.as_str(),
@@ -1800,6 +1818,7 @@ pub(crate) fn execute_broker_price_alert_remove(
                 env,
                 &env_cfg,
                 &mut session,
+                access_context,
                 dpop_options,
                 |token| {
                     execute_graphql(
@@ -1822,6 +1841,7 @@ pub(crate) fn execute_broker_price_alert_remove(
                 env,
                 &env_cfg,
                 &mut session,
+                access_context,
                 dpop_options,
                 |token| {
                     execute_graphql(
@@ -1850,12 +1870,14 @@ pub(crate) fn execute_broker_price_alert_remove(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lookup_price_alert_by_id(
     session_manager: &mut SessionManager,
     env: TargetEnv,
     env_cfg: &EnvConfig,
     session: &mut Session,
-    dpop_options: &crate::dpop::DpopRuntimeOptions,
+    access_context: crate::graphql::GraphqlAccessContext,
+    dpop_options: &crate::platform::dpop::DpopRuntimeOptions,
     input: &crate::helpers::BrokerInput,
     requested_alert_id: &str,
 ) -> Result<ResolvedPriceAlert> {
@@ -1870,6 +1892,7 @@ fn lookup_price_alert_by_id(
         env,
         env_cfg,
         session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -1878,7 +1901,7 @@ fn lookup_price_alert_by_id(
                 BROKER_PRICE_ALERTS_QUERY,
                 &security_variables,
                 Some("BrokerPriceAlerts"),
-                crate::graphql::GraphqlAccessContext::default(),
+                access_context,
                 dpop_options,
             )
         },
@@ -1901,6 +1924,7 @@ fn lookup_price_alert_by_id(
             env,
             env_cfg,
             session,
+            access_context,
             dpop_options,
             |token| {
                 execute_graphql(
@@ -1909,7 +1933,7 @@ fn lookup_price_alert_by_id(
                     BROKER_CRYPTO_PRICE_ALERTS_QUERY,
                     &crypto_variables,
                     Some("BrokerCryptoPriceAlerts"),
-                    crate::graphql::GraphqlAccessContext::default(),
+                    access_context,
                     dpop_options,
                 )
             },
@@ -2120,7 +2144,7 @@ fn load_broker_savings_plan_config_response_with_session(
     env_cfg: &EnvConfig,
     session: &mut Session,
     access_context: crate::graphql::GraphqlAccessContext,
-    dpop_options: &crate::dpop::DpopRuntimeOptions,
+    dpop_options: &crate::platform::dpop::DpopRuntimeOptions,
     portfolio_id: Option<&str>,
     isin: &str,
 ) -> Result<LoadedBrokerSavingsPlanConfig> {
@@ -2134,6 +2158,7 @@ fn load_broker_savings_plan_config_response_with_session(
         env,
         env_cfg,
         session,
+        access_context,
         dpop_options,
         portfolio_id,
     )?;
@@ -2151,6 +2176,7 @@ fn load_broker_savings_plan_config_response_with_session(
         env,
         env_cfg,
         session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -2404,14 +2430,14 @@ fn execute_broker_savings_plan_add_phase2(
         },
         Err(error) if is_definitive_savings_plan_rejection(&error) => {
             finalize_consumed(&started, current_epoch_seconds()).map_err(|_| {
-                anyhow!("SAVINGS_PLAN_SUBMISSION_UNKNOWN: backend rejected the submission but local state could not be finalized; inspect `sc broker savings-plans`")
+                anyhow!("SAVINGS_PLAN_SUBMISSION_UNKNOWN: backend rejected the submission but local state could not be finalized; inspect `{EXECUTABLE_NAME} broker savings-plans`")
             })?;
             return Err(anyhow!("SAVINGS_PLAN_SUBMISSION_FAILED: {error}"));
         }
         Err(error) => return savings_plan_unknown_submission_error(&started, error),
     };
     finalize_consumed(&started, current_epoch_seconds()).map_err(|_| {
-        anyhow!("SAVINGS_PLAN_SUBMISSION_UNKNOWN: mutation acknowledgement was received but local state could not be finalized; inspect `sc broker savings-plans`")
+        anyhow!("SAVINGS_PLAN_SUBMISSION_UNKNOWN: mutation acknowledgement was received but local state could not be finalized; inspect `{EXECUTABLE_NAME} broker savings-plans`")
     })?;
 
     let input = validated_broker_input(&prepared.ids, false)?;
@@ -2422,6 +2448,7 @@ fn execute_broker_savings_plan_add_phase2(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -2489,7 +2516,7 @@ fn prepare_savings_plan_add(
     env_cfg: &EnvConfig,
     session: &mut Session,
     access_context: crate::graphql::GraphqlAccessContext,
-    dpop_options: &crate::dpop::DpopRuntimeOptions,
+    dpop_options: &crate::platform::dpop::DpopRuntimeOptions,
 ) -> Result<PreparedSavingsPlanAdd> {
     let loaded_config = load_broker_savings_plan_config_response_with_session(
         session_manager,
@@ -2537,6 +2564,7 @@ fn prepare_savings_plan_add(
         env,
         env_cfg,
         session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -2647,7 +2675,7 @@ fn savings_plan_unknown_submission_error<T>(
 ) -> Result<T> {
     let _ = finalize_unknown(started, current_epoch_seconds());
     Err(anyhow!(
-        "SAVINGS_PLAN_SUBMISSION_UNKNOWN: {}. Inspect `sc broker savings-plans` for the matching account and portfolio before creating a new preview",
+        "SAVINGS_PLAN_SUBMISSION_UNKNOWN: {}. Inspect `{EXECUTABLE_NAME} broker savings-plans` for the matching account and portfolio before creating a new preview",
         crate::user_error_message(&error)
     ))
 }
@@ -2685,7 +2713,7 @@ fn savings_plan_command_template(
     json_mode: bool,
 ) -> String {
     let mut command = format!(
-        "sc broker savings-plans add --isin {} --amount {}",
+        "{EXECUTABLE_NAME} broker savings-plans add --isin {} --amount {}",
         args.isin.trim(),
         args.amount.trim()
     );
@@ -2824,6 +2852,7 @@ pub(crate) fn execute_broker_savings_plan_remove(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -2840,6 +2869,7 @@ pub(crate) fn execute_broker_savings_plan_remove(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -3390,8 +3420,9 @@ mod tests {
                 "portfolios:".to_string(),
                 "- portfolio-1".to_string(),
                 "- portfolio-2".to_string(),
-                "Select one with `sc broker context select --portfolio-id <PORTFOLIO_ID>`."
-                    .to_string(),
+                format!(
+                    "Select one with `{EXECUTABLE_NAME} broker context select --portfolio-id <PORTFOLIO_ID>`."
+                ),
             ]
         );
     }
@@ -4434,7 +4465,6 @@ mod tests {
         Session {
             access_token: "test-token".to_string(),
             refresh_token: None,
-            id_token: None,
             expires_at: Some(9_999_999_999),
             person_id: "person-1".to_string(),
             source: crate::session::LoginSource::DeviceCode,
@@ -4474,14 +4504,14 @@ mod tests {
     }
 
     fn ensure_runtime_dpop_key(config: &AppConfig) {
-        crate::dpop::DpopKeyMaterial::load_or_create_for_options(
+        crate::platform::dpop::DpopKeyMaterial::load_or_create_for_options(
             &crate::channel::current_dpop_runtime_options(config),
         )
         .expect("create runtime dpop key");
     }
 
     fn current_runtime_dpop_thumbprint(config: &AppConfig) -> String {
-        crate::dpop::DpopKeyMaterial::load_existing_for_options(
+        crate::platform::dpop::DpopKeyMaterial::load_existing_for_options(
             &crate::channel::current_dpop_runtime_options(config),
         )
         .expect("load runtime dpop key")
@@ -4505,7 +4535,7 @@ mod tests {
                     "data": {
                         "account": {
                             "id": "acc-1",
-                            "brokerPortfolios": [{ "id": "p-1" }]
+                            "brokerPortfolios": [{ "id": "p-1", "configuration": "SINGLE" }]
                         }
                     }
                 }"#,
@@ -4523,6 +4553,7 @@ mod tests {
             TargetEnv::Dev,
             &env_cfg,
             &mut session,
+            crate::graphql::GraphqlAccessContext::default(),
             &crate::channel::current_dpop_runtime_options(&config),
             None,
         )
@@ -4550,7 +4581,7 @@ mod tests {
                     "data": {
                         "account": {
                             "id": "acc-1",
-                            "brokerPortfolios": [{ "id": "p-2" }, { "id": "p-1" }]
+                            "brokerPortfolios": [{ "id": "p-2", "configuration": "SINGLE" }, { "id": "p-1", "configuration": "SINGLE" }]
                         }
                     }
                 }"#,
@@ -4568,6 +4599,7 @@ mod tests {
             TargetEnv::Dev,
             &env_cfg,
             &mut session,
+            crate::graphql::GraphqlAccessContext::default(),
             &crate::channel::current_dpop_runtime_options(&config),
             None,
         ) {
@@ -5451,5 +5483,131 @@ mod tests {
         assert!(lines.iter().any(|line| line == "venue_fee: <none>"));
         assert!(lines.iter().any(|line| line == "crypto_spread_fee: <none>"));
         assert!(lines.iter().any(|line| line == "total_tax: <none>"));
+    }
+    #[test]
+    fn price_alert_removal_preserves_session_mode_through_security_and_crypto_lookup() {
+        for crypto in [false, true] {
+            for read_only in [false, true] {
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let mut server = Server::new();
+                let _channel = TestChannelGuard::for_server(&server);
+                let _config_dir =
+                    EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().to_string());
+                let config = sample_runtime_config();
+                ensure_runtime_dpop_key(&config);
+                let mut sessions = file_session_manager(&tmp);
+                save_active_test_session(&mut sessions, &config);
+                let mut stored = sessions.load_required_active().expect("session");
+                stored.mode = read_only.then_some(crate::session::SessionMode::LocalReadOnly);
+                sessions.save_active(&stored).expect("save mode");
+                let security_items = if crypto {
+                    json!([])
+                } else {
+                    json!([{"items": [{"id": "alert-1", "security": {"isin": "US0378331005"}}]}])
+                };
+                let security = server.mock("POST", "/")
+                    .match_header("authorization", expected_authorization_header())
+                    .match_body(mockito::Matcher::PartialJson(json!({"operation_name": "BrokerPriceAlerts"})))
+                    .with_status(200).with_header("content-type", "application/json")
+                    .with_body(json!({"data": {"account": {"brokerPortfolio": {"priceAlerts": {"itemsPerInstrument": security_items}}}}}).to_string())
+                    .expect(1).create();
+                let crypto_lookup = server.mock("POST", "/")
+                    .match_body(mockito::Matcher::PartialJson(json!({"operation_name": "BrokerCryptoPriceAlerts"})))
+                    .with_status(200).with_header("content-type", "application/json")
+                    .with_body(json!({"data": {"account": {"brokerPortfolio": {"crypto": {"priceAlerts": {"itemsPerInstrument": [{"items": [{"id": "alert-1", "coin": {"ticker": "BTC"}}]}]}}}}}}).to_string())
+                    .expect(usize::from(crypto)).create();
+                let (operation, field, kind) = if crypto {
+                    (
+                        "BrokerRemoveCryptoPriceAlert",
+                        "removeCryptoPriceAlert",
+                        "crypto",
+                    )
+                } else {
+                    ("BrokerRemovePriceAlert", "removePriceAlert", "security")
+                };
+                let mutation = server.mock("POST", "/")
+                    .match_header("authorization", expected_authorization_header())
+                    .match_body(mockito::Matcher::PartialJson(json!({"operation_name": operation, "variables": {"portfolioId": "portfolio-1", "alertId": "alert-1"}})))
+                    .with_status(200).with_header("content-type", "application/json")
+                    .with_body(json!({"data": {field: {"id": "alert-1"}}}).to_string())
+                    .expect(usize::from(!read_only)).create();
+                let result = execute_broker_price_alert_remove(
+                    crate::cli::BrokerPriceAlertRemoveArgs {
+                        portfolio_id: Some("portfolio-1".into()),
+                        alert_id: "alert-1".into(),
+                        json: false,
+                    },
+                    &config,
+                    &mut sessions,
+                );
+                if read_only {
+                    assert!(
+                        result
+                            .expect_err("read-only mode blocks deletion")
+                            .to_string()
+                            .contains(crate::graphql::LOCAL_READ_ONLY_ERROR_PREFIX)
+                    );
+                } else {
+                    let result = result.expect("remove selected alert");
+                    assert_eq!(result["result"]["removed"], true);
+                    assert_eq!(result["result"]["kind"], kind);
+                    assert_eq!(result["result"]["alert_id"], "alert-1");
+                }
+                security.assert();
+                crypto_lookup.assert();
+                mutation.assert();
+                assert_eq!(
+                    sessions.load_required_active().expect("unchanged session"),
+                    stored
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn watchlist_removal_preserves_the_loaded_session_mode() {
+        for read_only in [false, true] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let mut server = Server::new();
+            let _channel = TestChannelGuard::for_server(&server);
+            let _config_dir =
+                EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().to_string());
+            let config = sample_runtime_config();
+            ensure_runtime_dpop_key(&config);
+            let mut sessions = file_session_manager(&tmp);
+            save_active_test_session(&mut sessions, &config);
+            let mut stored = sessions.load_required_active().expect("session");
+            stored.mode = read_only.then_some(crate::session::SessionMode::LocalReadOnly);
+            sessions.save_active(&stored).expect("save mode");
+            let mutation = server.mock("POST", "/")
+                .match_header("authorization", expected_authorization_header())
+                .match_body(mockito::Matcher::PartialJson(json!({"operation_name": "BrokerRemoveFromWatchlist"})))
+                .with_status(200).with_header("content-type", "application/json")
+                .with_body(json!({"data": {"removeFromWatchlist": {"security": {"isin": "US0378331005", "isOnWatchlist": false}}}}).to_string())
+                .expect(usize::from(!read_only)).create();
+            let result = execute_broker_watchlist_remove(
+                crate::cli::BrokerWatchlistRemoveArgs {
+                    portfolio_id: Some("portfolio-1".into()),
+                    isin: "US0378331005".into(),
+                    json: false,
+                },
+                &config,
+                &mut sessions,
+            );
+            if read_only {
+                assert!(
+                    result
+                        .expect_err("read-only mode blocks deletion")
+                        .to_string()
+                        .contains(crate::graphql::LOCAL_READ_ONLY_ERROR_PREFIX)
+                );
+            } else {
+                assert_eq!(
+                    result.expect("remove watchlist entry")["result"]["is_on_watchlist"],
+                    false
+                );
+            }
+            mutation.assert();
+        }
     }
 }

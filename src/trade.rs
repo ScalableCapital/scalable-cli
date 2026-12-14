@@ -1,3 +1,5 @@
+use crate::broker::trade::SellQuantity;
+use crate::platform::EXECUTABLE_NAME;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::map::Entry;
@@ -24,6 +26,7 @@ query getTradingTradability($personId: ID!, $isin: ID!, $portfolioId: ID!) {
       }
       featureFlags {
         knockoutWarnings
+        fractionalOrderQuantity
       }
       security(isin: $isin) {
         id
@@ -338,7 +341,8 @@ pub struct TradeTradabilityGate {
     pub selected_venue: String,
     pub selected_venue_status: String,
     pub selected_venue_unavailability_reason: Option<String>,
-    pub selected_venue_sellable: Option<f64>,
+    pub selected_venue_sellable: Option<SellQuantity>,
+    pub partial_fractional_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -682,14 +686,16 @@ pub fn parse_tradability_gate(
             .iter()
             .find(|item| item.get("venue").and_then(Value::as_str) == Some(selected_venue.as_str()))
             .and_then(|item| item.get("sellable"))
-            .and_then(Value::as_f64)
+            .filter(|value| value.is_number())
             .ok_or_else(|| {
                 anyhow!(
                     "Trade response invalid: missing sellable quantity for selected venue '{}'",
                     selected_venue
                 )
             })?;
-        Some(sellable)
+        Some(SellQuantity::from_raw(&serde_json::value::to_raw_value(
+            sellable,
+        )?)?)
     } else {
         None
     };
@@ -702,6 +708,9 @@ pub fn parse_tradability_gate(
         selected_venue_status,
         selected_venue_unavailability_reason,
         selected_venue_sellable,
+        partial_fractional_enabled: response
+            .pointer("/account/brokerPortfolio/featureFlags/fractionalOrderQuantity")
+            .and_then(Value::as_bool),
     })
 }
 
@@ -816,7 +825,7 @@ fn evaluate_required_suitability(
 ) -> Result<TradeComplianceDecision> {
     if !required.suitability_type.supported_in_broker_trade() {
         bail!(
-            "UNSUPPORTED_TRADE_SUITABILITY_TYPE: {} suitability is not supported in sc broker trade; use web or mobile for this product flow.",
+            "UNSUPPORTED_TRADE_SUITABILITY_TYPE: {} suitability is not supported in {EXECUTABLE_NAME} broker trade; use web or mobile for this product flow.",
             required.suitability_type.as_str()
         );
     }
@@ -2435,7 +2444,10 @@ mod tests {
 
         let gate = parse_tradability_gate(&response, TradeSide::Sell, None)
             .expect("sell tradability gate should parse");
-        assert_eq!(gate.selected_venue_sellable, Some(2.5));
+        assert_eq!(
+            gate.selected_venue_sellable,
+            Some(SellQuantity::parse("2.5").unwrap())
+        );
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use anyhow::{Result, bail};
 
 use crate::config::{AppConfig, AuthConfig, EnvConfig, TargetEnv};
-use crate::dpop::DpopRuntimeOptions;
+use crate::platform::EXECUTABLE_NAME;
+use crate::platform::dpop::DpopRuntimeOptions;
 
 #[cfg(not(feature = "channel-prod"))]
 mod generated_dev_channel {
@@ -111,7 +112,7 @@ pub fn require_current_channel(env: TargetEnv) -> Result<()> {
     let current = current_env();
     if env != current {
         bail!(
-            "Stored session belongs to {env}, but this binary is locked to {current}. Run 'sc login' to replace it."
+            "Stored session belongs to {env}, but this binary is locked to {current}. Run '{EXECUTABLE_NAME} login' to replace it."
         );
     }
     Ok(())

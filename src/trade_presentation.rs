@@ -1,10 +1,11 @@
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
+use crate::broker::trade::confirmation::ConfirmationPhase1Input;
+use crate::platform::EXECUTABLE_NAME;
 #[cfg(test)]
 use crate::trade::NumberOfShares;
 use crate::trade::{TradeComplianceDecision, TradeSide};
-use crate::trade_confirmation::ConfirmationPhase1Input;
 use crate::trade_execution::{
     ORDER_SIDE_BUY, ORDER_SIDE_SELL, PreparedTrade, canonical_decimal_from_f64,
 };
@@ -892,7 +893,7 @@ pub(crate) fn build_phase1_command_template(
     json_mode: bool,
 ) -> String {
     let mut cmd = format!(
-        "sc broker trade {} --isin {} --order-type {}",
+        "{EXECUTABLE_NAME} broker trade {} --isin {} --order-type {}",
         phase1_input.side, phase1_input.isin, phase1_input.order_type
     );
     append_phase1_sizing_argument(&mut cmd, phase1_input);
@@ -1134,12 +1135,7 @@ pub(crate) fn presentation_required_leaf_paths(side: TradeSide) -> Vec<&'static 
 fn presentation_required_leaf_paths_for_root(side: TradeSide, root: &Value) -> Vec<&'static str> {
     phase1_fields(side)
         .iter()
-        .filter(|field| {
-            if should_omit_optional_nullable_presentation_field(root, field) {
-                return false;
-            }
-            true
-        })
+        .filter(|field| !should_omit_optional_nullable_presentation_field(root, field))
         .map(|field| field.path)
         .collect()
 }
@@ -1766,9 +1762,9 @@ pub(crate) fn render_trade_sell_text(payload: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::trade::confirmation::ConfirmationFields;
     use crate::config::TargetEnv;
     use crate::trade::TradeTradabilityGate;
-    use crate::trade_confirmation::ConfirmationFields;
     use crate::trade_execution::TradeIntent;
     use crate::trade_venue::VENUE_LABEL_SEIX;
 
@@ -1872,7 +1868,10 @@ mod tests {
                 selected_venue: "SEIX".to_string(),
                 selected_venue_status: "TRADABLE_WITHOUT_APPROPRIATENESS".to_string(),
                 selected_venue_unavailability_reason: None,
-                selected_venue_sellable: Some(9.0),
+                selected_venue_sellable: Some(
+                    crate::broker::trade::SellQuantity::parse("9").unwrap(),
+                ),
+                partial_fractional_enabled: None,
             },
             compliance_decision: crate::trade::TradeComplianceDecision::not_required(),
             warning_json: Value::Null,
@@ -2064,7 +2063,9 @@ mod tests {
 
         assert_eq!(
             template,
-            "sc broker trade buy --isin DE0007100000 --order-type stop-limit --amount 500 --venue SEIX --limit-price 48.50 --stop-price 47.00 --json"
+            format!(
+                "{EXECUTABLE_NAME} broker trade buy --isin DE0007100000 --order-type stop-limit --amount 500 --venue SEIX --limit-price 48.50 --stop-price 47.00 --json"
+            )
         );
     }
 
@@ -2075,7 +2076,9 @@ mod tests {
 
         assert_eq!(
             template,
-            "sc broker trade sell --isin DE0007100000 --order-type stop-limit --shares 9 --venue SEIX --limit-price 48.50 --stop-price 47.00 --confirm scb1_test --json"
+            format!(
+                "{EXECUTABLE_NAME} broker trade sell --isin DE0007100000 --order-type stop-limit --shares 9 --venue SEIX --limit-price 48.50 --stop-price 47.00 --confirm scb1_test --json"
+            )
         );
     }
 
@@ -2086,7 +2089,9 @@ mod tests {
 
         assert_eq!(
             template,
-            "sc broker trade buy --isin DE0007100000 --order-type stop-limit --amount 500 --venue SEIX --limit-price 48.50 --stop-price 47.00 --confirm scb1_test --acknowledge-appropriateness-warning --json"
+            format!(
+                "{EXECUTABLE_NAME} broker trade buy --isin DE0007100000 --order-type stop-limit --amount 500 --venue SEIX --limit-price 48.50 --stop-price 47.00 --confirm scb1_test --acknowledge-appropriateness-warning --json"
+            )
         );
     }
 
@@ -2096,7 +2101,9 @@ mod tests {
 
         assert_eq!(
             template,
-            "sc broker trade buy --isin DE0007100000 --order-type stop-limit --shares 9 --venue SEIX --limit-price 48.50 --stop-price 47.00 --json"
+            format!(
+                "{EXECUTABLE_NAME} broker trade buy --isin DE0007100000 --order-type stop-limit --shares 9 --venue SEIX --limit-price 48.50 --stop-price 47.00 --json"
+            )
         );
     }
 

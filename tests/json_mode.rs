@@ -95,6 +95,7 @@ fn capabilities_returns_machine_json_envelope() {
     assert!(commands.contains(&json!("broker.portfolio-groups.assign")));
     assert!(commands.contains(&json!("broker.portfolio-groups.unassign")));
     assert!(commands.contains(&json!("broker.chart")));
+    assert!(commands.contains(&json!("broker.performance-matrix")));
     assert!(commands.contains(&json!("broker.candlesticks")));
     assert!(commands.contains(&json!("broker.quote")));
     assert!(commands.contains(&json!("broker.price-alerts.remove")));
@@ -132,7 +133,29 @@ fn capabilities_returns_machine_json_envelope() {
         buy_workflow["phase_1_presentation_requirement"]["confirmation_must_be_separate_step"],
         json!(true)
     );
-    assert!(buy_workflow["phase_1_command_template_json"].is_string());
+    let executable = if cfg!(target_os = "windows") {
+        "scalable-cli.exe"
+    } else {
+        "sc"
+    };
+    for workflow in [
+        "broker.trade.buy",
+        "broker.trade.sell",
+        "broker.savings-plans.add",
+    ] {
+        for key in [
+            "phase_1_command_template_json",
+            "phase_2_command_template_json",
+        ] {
+            let template = data["workflows"][workflow][key]
+                .as_str()
+                .expect("command template");
+            assert!(
+                template.starts_with(&format!("{executable} ")),
+                "{template}"
+            );
+        }
+    }
     assert!(
         buy_workflow["phase_1_command_template_json_shares"]
             .as_str()

@@ -38,7 +38,7 @@ fn assert_trailing_flow(percent: bool, outcome: TrailingFlowOutcome) {
         "data": {
             "account": {
                 "id": "person-1",
-                "brokerPortfolios": [{"id": "portfolio-1"}],
+                "brokerPortfolios": [{"id": "portfolio-1", "configuration": "SINGLE"}],
             },
         },
     })
@@ -122,18 +122,18 @@ fn assert_trailing_flow(percent: bool, outcome: TrailingFlowOutcome) {
         }
         TrailingFlowOutcome::TamperedStop => {
             stored.phase1_input.initial_stop_price = Some("94".to_string());
-            upsert_confirmation(stored.clone(), current_epoch_seconds()).unwrap();
+            upsert_confirmation(&TradeStateLock::acquire().unwrap(), stored.clone(), current_epoch_seconds()).unwrap();
         }
         TrailingFlowOutcome::TamperedChecksum => {
             stored.phase1_input.initial_stop_price = Some("94".to_string());
             let mut checksum = stored.snapshot_payload.clone();
             checksum["intent"]["stop_price"] = json!("94");
             stored.intent_checksum = checksum_for_payload(&checksum);
-            upsert_confirmation(stored.clone(), current_epoch_seconds()).unwrap();
+            upsert_confirmation(&TradeStateLock::acquire().unwrap(), stored.clone(), current_epoch_seconds()).unwrap();
         }
         TrailingFlowOutcome::Expired => {
             stored.expires_at_epoch = current_epoch_seconds() - 1;
-            upsert_confirmation(stored.clone(), current_epoch_seconds()).unwrap();
+            upsert_confirmation(&TradeStateLock::acquire().unwrap(), stored.clone(), current_epoch_seconds()).unwrap();
         }
         _ => {}
     }
@@ -196,7 +196,7 @@ fn assert_trailing_flow(percent: bool, outcome: TrailingFlowOutcome) {
                 "input": {
                     "isin": "DE0007100000",
                     "side": "SELL",
-                    "numberOfShares": 2.0,
+                    "numberOfShares": 2,
                     "currency": "EUR",
                     "venue": "MUNC",
                     "stopPrice": expected_stop,
@@ -324,7 +324,7 @@ fn trailing_preview_rejects_xetra_and_missing_bid_without_placement() {
                 "data": {
                     "account": {
                         "id": "person-1",
-                        "brokerPortfolios": [{"id": "portfolio-1"}],
+                        "brokerPortfolios": [{"id": "portfolio-1", "configuration": "SINGLE"}],
                     },
                 },
             })

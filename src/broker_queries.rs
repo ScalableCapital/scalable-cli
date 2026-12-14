@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, FixedOffset, NaiveDate};
+use chrono::NaiveDate;
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 
@@ -10,73 +10,6 @@ use crate::cli::{
 };
 
 use crate::quote_source::QuoteSource;
-
-const VALID_BROKER_TRANSACTION_TYPE_FILTERS: &[&str] = &[
-    "BUY",
-    "SELL",
-    "SAVINGS_PLAN",
-    "DEPOSIT",
-    "WITHDRAWAL",
-    "DISTRIBUTION",
-    "FEE",
-    "INTEREST",
-    "TAX",
-    "TAX_RETURN",
-    "SWAP_IN",
-    "SWAP_OUT",
-    "TRANSFER_IN",
-    "TRANSFER_OUT",
-    "CURRENCY_SWITCH_BUY",
-    "CURRENCY_SWITCH_SELL",
-    "CASH_TRANSFER_IN",
-    "CASH_TRANSFER_OUT",
-    "POCKET_MONEY",
-    "REINVESTMENT",
-    "REINVESTMENT_DISTRIBUTION",
-    "REINVESTMENT_POCKET_MONEY",
-];
-
-const VALID_BROKER_TRANSACTION_STATUSES: &[&str] = &[
-    "CREATED",
-    "REQUESTED",
-    "PENDING",
-    "PARTIAL_FILLED",
-    "FILLED",
-    "SETTLED",
-    "CANCELLED",
-    "CANCEL_REQUESTED",
-    "EXPIRED",
-    "REJECTED",
-    "CONFIRMED",
-];
-
-const CRYPTO_TRANSACTION_STATUSES: &[&str] = &[
-    "REQUESTED",
-    "PENDING",
-    "PARTIAL_FILLED",
-    "FILLED",
-    "SETTLED",
-    "CANCELLED",
-    "CANCEL_REQUESTED",
-    "EXPIRED",
-    "REJECTED",
-    "CONFIRMED",
-];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NormalizedBrokerTransactionsQueryInput {
-    pub(crate) page_size: u16,
-    pub(crate) cursor: Option<String>,
-    pub(crate) crypto_cursor: Option<String>,
-    pub(crate) type_filter: Option<Vec<String>>,
-    pub(crate) status: Option<Vec<String>>,
-    pub(crate) search_term: Option<String>,
-    pub(crate) from_time_seconds: Option<i64>,
-    pub(crate) to_time_seconds: Option<i64>,
-    pub(crate) isin: Option<String>,
-    pub(crate) crypto_ticker: Option<String>,
-    pub(crate) include_reinvestment_subtypes: bool,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NormalizedBrokerDerivativesSearchQueryInput {
@@ -119,22 +52,6 @@ pub(crate) struct NormalizedDateRange {
 pub(crate) struct NormalizedDerivativeSort {
     pub(crate) field: String,
     pub(crate) order: String,
-}
-
-pub(crate) fn broker_transactions_type_filter_help() -> String {
-    format_enum_filter_help(
-        "Transaction type filter (repeatable). Accepted values",
-        VALID_BROKER_TRANSACTION_TYPE_FILTERS,
-        "Input is normalized, so values like `buy`, `cash transfer in`, and `cash-transfer-in` are accepted.",
-    )
-}
-
-pub(crate) fn broker_transactions_status_help() -> String {
-    format_enum_filter_help(
-        "Transaction status filter (repeatable). Accepted values",
-        VALID_BROKER_TRANSACTION_STATUSES,
-        "Input is normalized, so values like `filled` and `partial filled` are accepted.",
-    )
 }
 
 pub const BROKER_OVERVIEW_QUERY: &str = r#"
@@ -286,92 +203,6 @@ query BrokerPortfolioChart($accountId: ID!, $portfolioId: ID!) {
           valuation
           absoluteReturn
           timestampUtc { time }
-        }
-      }
-    }
-  }
-}
-"#;
-
-pub const BROKER_TRANSACTIONS_QUERY: &str = r#"
-query BrokerTransactions(
-  $accountId: ID!
-  $portfolioId: ID!
-  $brokerInput: BrokerTransactionInput!
-  $cryptoInput: CryptoTransactionInput!
-  $includeCrypto: Boolean!
-) {
-  account(id: $accountId) {
-    brokerPortfolio(id: $portfolioId) {
-      moreTransactions(input: $brokerInput) {
-        cursor
-        total
-        transactions {
-          __typename
-          id
-          currency
-          type
-          status
-          isCancellation
-          lastEventDateTime
-          description
-          custodian
-          ... on BrokerSecurityTransactionSummary {
-            isin
-            securityTransactionType
-            quantity
-            amount
-            side
-            limitPrice
-            stopPrice
-          }
-          ... on BrokerCashTransactionSummary {
-            relatedIsin
-            cashTransactionType
-            amount
-          }
-          ... on BrokerNonTradeSecurityTransactionSummary {
-            isin
-            nonTradeSecurityTransactionType
-            quantity
-            amount
-          }
-          ... on BrokerEltifTransactionSummary {
-            isin
-            securityTransactionType
-            eltifQuantity
-            amount
-            side
-          }
-        }
-      }
-      crypto @include(if: $includeCrypto) {
-        moreTransactions(input: $cryptoInput) {
-          cursor
-          total
-          transactions {
-            __typename
-            id
-            currency
-            type
-            status
-            lastEventDateTime
-            description
-            ... on CryptoSecurityTransactionSummary {
-              ticker
-              securityTransactionType
-              coinQuantity
-              quantity
-              amount
-              side
-            }
-            ... on CryptoNonTradeSecurityTransactionSummary {
-              nonTradeSecurityTransactionType
-              coinQuantity
-              quantity
-              amount
-            }
-          }
         }
       }
     }
@@ -1313,123 +1144,6 @@ pub(crate) fn validate_broker_chart_amount(value: Option<&Value>, field: &str) -
             "Broker response invalid: {field} must be a decimal number or string"
         )),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn normalize_broker_transactions_query_input(
-    page_size: u16,
-    cursor: Option<&str>,
-    crypto_cursor: Option<&str>,
-    type_filter: &[String],
-    status: &[String],
-    search_term: Option<&str>,
-    from_time: Option<&str>,
-    to_time: Option<&str>,
-    isin: Option<&str>,
-    crypto_ticker: Option<&str>,
-    include_reinvestment_subtypes: bool,
-) -> Result<NormalizedBrokerTransactionsQueryInput> {
-    if page_size == 0 || page_size > 100 {
-        return Err(anyhow!(
-            "Broker input invalid: field 'page_size' must be between 1 and 100"
-        ));
-    }
-
-    let normalized_cursor = normalize_optional_non_empty_string(cursor);
-    let normalized_crypto_cursor = normalize_optional_non_empty_string(crypto_cursor);
-    let normalized_type_filter = normalize_enum_filter_values(type_filter, "type_filter")?;
-    validate_enum_filter_values(
-        normalized_type_filter.as_deref(),
-        "type_filter",
-        VALID_BROKER_TRANSACTION_TYPE_FILTERS,
-    )?;
-    let normalized_status = normalize_enum_filter_values(status, "status")?;
-    validate_enum_filter_values(
-        normalized_status.as_deref(),
-        "status",
-        VALID_BROKER_TRANSACTION_STATUSES,
-    )?;
-    let normalized_search_term = normalize_optional_non_empty_string(search_term);
-    let normalized_isin = normalize_optional_non_empty_string(isin);
-    let normalized_crypto_ticker =
-        normalize_optional_non_empty_string(crypto_ticker).map(|value| value.to_ascii_uppercase());
-
-    let from_time_parsed = from_time
-        .map(|value| parse_iso_8601_timestamp(value, "from_time"))
-        .transpose()?;
-    let to_time_parsed = to_time
-        .map(|value| parse_iso_8601_timestamp(value, "to_time"))
-        .transpose()?;
-    if let (Some(from), Some(to)) = (&from_time_parsed, &to_time_parsed)
-        && from > to
-    {
-        return Err(anyhow!(
-            "Broker input invalid: field 'from_time' must be before or equal to 'to_time'"
-        ));
-    }
-    let from_time_seconds = from_time_parsed.map(epoch_seconds);
-    let to_time_seconds = to_time_parsed.map(epoch_seconds);
-
-    Ok(NormalizedBrokerTransactionsQueryInput {
-        page_size,
-        cursor: normalized_cursor,
-        crypto_cursor: normalized_crypto_cursor,
-        type_filter: normalized_type_filter,
-        status: normalized_status,
-        search_term: normalized_search_term,
-        from_time_seconds,
-        to_time_seconds,
-        isin: normalized_isin,
-        crypto_ticker: normalized_crypto_ticker,
-        include_reinvestment_subtypes,
-    })
-}
-
-pub(crate) fn broker_transactions_variables_from_normalized(
-    input: &BrokerInput,
-    normalized: &NormalizedBrokerTransactionsQueryInput,
-) -> Value {
-    let crypto_status: Option<Vec<&str>> = normalized.status.as_ref().map(|statuses| {
-        statuses
-            .iter()
-            .map(String::as_str)
-            .filter(|status| CRYPTO_TRANSACTION_STATUSES.contains(status))
-            .collect()
-    });
-    // An unsupported-only filter must skip crypto, never become an unfiltered request.
-    let include_crypto = crypto_status
-        .as_ref()
-        .is_none_or(|statuses| !statuses.is_empty());
-    let broker_input = json!({
-        "pageSize": normalized.page_size,
-        "cursor": normalized.cursor.clone(),
-        "type": normalized.type_filter.clone(),
-        "status": normalized.status.clone(),
-        "searchTerm": normalized.search_term.clone(),
-        "fromTime": normalized.from_time_seconds,
-        "toTime": normalized.to_time_seconds,
-        "isin": normalized.isin.clone(),
-        "includeReinvestmentSubtypes": normalized.include_reinvestment_subtypes,
-    });
-    let crypto_input = json!({
-        "pageSize": normalized.page_size,
-        "cursor": normalized.crypto_cursor.clone(),
-        "type": normalized.type_filter.clone(),
-        "status": crypto_status,
-        "searchTerm": normalized.search_term.clone(),
-        "fromTime": normalized.from_time_seconds,
-        "toTime": normalized.to_time_seconds,
-        "coin": normalized.crypto_ticker.clone(),
-        "includeReinvestmentSubtypes": normalized.include_reinvestment_subtypes,
-    });
-
-    json!({
-        "accountId": input.account_id,
-        "portfolioId": input.portfolio_id,
-        "brokerInput": broker_input,
-        "cryptoInput": crypto_input,
-        "includeCrypto": include_crypto,
-    })
 }
 
 pub fn broker_transaction_details_variables(
@@ -2484,117 +2198,10 @@ fn compare_decimal_abs(
     Ordering::Equal
 }
 
-fn normalize_optional_non_empty_string(raw: Option<&str>) -> Option<String> {
+pub(crate) fn normalize_optional_non_empty_string(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToString::to_string)
-}
-
-fn parse_iso_8601_timestamp(raw: &str, field: &str) -> Result<DateTime<FixedOffset>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(anyhow!(
-            "Broker input invalid: field '{field}' must be a non-empty ISO-8601 timestamp"
-        ));
-    }
-    let parsed = DateTime::parse_from_rfc3339(trimmed).map_err(|_| {
-        anyhow!("Broker input invalid: field '{field}' must be an ISO-8601 timestamp with timezone")
-    })?;
-    Ok(parsed)
-}
-
-fn epoch_seconds(timestamp: DateTime<FixedOffset>) -> i64 {
-    timestamp.timestamp()
-}
-
-fn normalize_enum_filter_values(values: &[String], field: &str) -> Result<Option<Vec<String>>> {
-    if values.is_empty() {
-        return Ok(None);
-    }
-
-    let mut normalized = values
-        .iter()
-        .map(|value| normalize_enum_filter_value(value, field))
-        .collect::<Result<Vec<_>>>()?;
-    normalized.sort();
-    normalized.dedup();
-
-    if normalized.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(normalized))
-    }
-}
-
-fn normalize_enum_filter_value(raw: &str, field: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(anyhow!(
-            "Broker input invalid: field '{field}' contains an empty value"
-        ));
-    }
-
-    let mut normalized = String::with_capacity(trimmed.len() + 4);
-    let mut prev_was_word = false;
-    let mut prev_was_lower_or_digit = false;
-
-    for ch in trimmed.chars() {
-        if ch.is_ascii_alphanumeric() {
-            if ch.is_ascii_uppercase() && prev_was_lower_or_digit && !normalized.ends_with('_') {
-                normalized.push('_');
-            }
-            normalized.push(ch.to_ascii_uppercase());
-            prev_was_word = true;
-            prev_was_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
-            continue;
-        }
-
-        if ch == '_' || ch == '-' || ch == ' ' {
-            if prev_was_word && !normalized.ends_with('_') {
-                normalized.push('_');
-            }
-            prev_was_word = false;
-            prev_was_lower_or_digit = false;
-            continue;
-        }
-
-        return Err(anyhow!(
-            "Broker input invalid: field '{field}' contains unsupported characters"
-        ));
-    }
-
-    let collapsed = normalized.trim_matches('_').to_string();
-    if collapsed.is_empty() {
-        return Err(anyhow!(
-            "Broker input invalid: field '{field}' contains an empty value"
-        ));
-    }
-    Ok(collapsed)
-}
-
-fn validate_enum_filter_values(
-    values: Option<&[String]>,
-    field: &str,
-    allowed: &[&str],
-) -> Result<()> {
-    let Some(values) = values else {
-        return Ok(());
-    };
-
-    for value in values {
-        if !allowed.contains(&value.as_str()) {
-            return Err(anyhow!(
-                "Broker input invalid: field '{field}' value '{value}' is not supported. Valid values: {}",
-                allowed.join(", ")
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-fn format_enum_filter_help(prefix: &str, allowed: &[&str], normalization_hint: &str) -> String {
-    format!("{prefix}: {}. {normalization_hint}", allowed.join(", "))
 }
 
 pub(crate) fn normalize_broker_isin(raw: &str, field: &str) -> Result<String> {
@@ -2605,51 +2212,8 @@ pub(crate) fn normalize_broker_isin(raw: &str, field: &str) -> Result<String> {
         ));
     }
 
-    let canonical = trimmed.to_ascii_uppercase();
-    if !is_valid_isin(&canonical) {
-        return Err(anyhow!(
-            "Broker input invalid: field '{field}' must be a valid ISIN"
-        ));
-    }
-
-    Ok(canonical)
-}
-
-fn is_valid_isin(isin: &str) -> bool {
-    let bytes = isin.as_bytes();
-    if bytes.len() != 12
-        || !bytes[..2].iter().all(u8::is_ascii_alphabetic)
-        || !bytes[2..11].iter().all(u8::is_ascii_alphanumeric)
-        || !bytes[11].is_ascii_digit()
-    {
-        return false;
-    }
-
-    let mut expanded = String::with_capacity(24);
-    for byte in isin.bytes() {
-        match byte {
-            b'0'..=b'9' => expanded.push(char::from(byte)),
-            b'A'..=b'Z' => expanded.push_str((u16::from(byte - b'A') + 10).to_string().as_str()),
-            b'a'..=b'z' => expanded.push_str((u16::from(byte - b'a') + 10).to_string().as_str()),
-            _ => return false,
-        }
-    }
-
-    let mut sum = 0_u32;
-    let mut should_double = false;
-    for byte in expanded.bytes().rev() {
-        let mut digit = u32::from(byte - b'0');
-        if should_double {
-            digit *= 2;
-            if digit > 9 {
-                digit = (digit / 10) + (digit % 10);
-            }
-        }
-        sum += digit;
-        should_double = !should_double;
-    }
-
-    sum.is_multiple_of(10)
+    crate::isin::normalize(trimmed)
+        .ok_or_else(|| anyhow!("Broker input invalid: field '{field}' must be a valid ISIN"))
 }
 
 #[cfg(test)]

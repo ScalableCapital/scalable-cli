@@ -8,9 +8,9 @@ use crate::broker_queries::normalize_broker_isin;
 use crate::cli::{BrokerCandlesticksArgs, BrokerCandlesticksTimeframe};
 use crate::config::AppConfig;
 use crate::graphql::execute_graphql_typed;
+use crate::identity::session_refresh::execute_with_refresh_retry;
 use crate::quote_source::QuoteSource;
 use crate::session::SessionManager;
-use crate::session_refresh::execute_with_refresh_retry;
 use crate::trade_execution::normalize_decimal_str;
 
 pub(crate) const QUERY: &str = r#"
@@ -55,7 +55,7 @@ pub(crate) fn execute(
     let variables = variables(&args.isin, args.timeframe, args.quote_source)?;
     let requested_isin = variables["isin"].as_str().expect("validated ISIN");
     let dpop_options = crate::channel::current_dpop_runtime_options(config);
-    let env = crate::resolve_active_env(session_manager)?;
+    let env = crate::active_session::resolve_active_env(session_manager)?;
     let env_cfg = crate::channel::current_env_config();
     let loaded = load_active_session(session_manager, env, &env_cfg, &dpop_options)?;
     let mut session = loaded.session;
@@ -64,6 +64,7 @@ pub(crate) fn execute(
         env,
         &env_cfg,
         &mut session,
+        loaded.access_context,
         &dpop_options,
         |token| {
             execute_graphql_typed(
@@ -181,7 +182,7 @@ fn map_candlesticks_response(
 }
 
 // Keep decimal strings exact, including prices below the precision of f64.
-// JSON numbers may use exponent notation; string prices must use plain-decimal notation.
+// JSON numbers may use exponent notation; string prices follow PR #87's plain-decimal contract.
 fn price(value: &RawValue) -> Result<String> {
     let token = value.get();
     if token.len() > 4096 {

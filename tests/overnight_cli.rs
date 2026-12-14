@@ -88,7 +88,14 @@ fn overnight_json_without_session_returns_machine_envelope() {
     assert_eq!(envelope["error"]["code"], json!("no_session"));
     assert_eq!(
         envelope["hints"],
-        json!(["Run 'sc login' first to create a session."])
+        json!([format!(
+            "Run '{} login' first to create a session.",
+            if cfg!(target_os = "windows") {
+                "scalable-cli.exe"
+            } else {
+                "sc"
+            }
+        )])
     );
 }
 

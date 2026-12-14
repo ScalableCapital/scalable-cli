@@ -5,6 +5,10 @@ use serde_json::Value;
 use std::borrow::Cow;
 
 use crate::auth::{REFRESH_RELOGIN_REQUIRED_PREFIX, REFRESH_RETRYABLE_PREFIX};
+use crate::broker::trade::controls::{
+    LOCAL_TRADE_CONTROL_ISIN_DENIED_PREFIX, LOCAL_TRADE_CONTROL_ISIN_NOT_ALLOWED_PREFIX,
+    LOCAL_TRADE_CONTROL_ORDER_NOTIONAL_EXCEEDED_PREFIX,
+};
 use crate::broker_projections::BROKER_CHART_DATA_UNAVAILABLE_PREFIX;
 use crate::broker_shared::{
     BROKER_PORTFOLIO_GROUP_ALREADY_EXISTS_ERROR_PREFIX,
@@ -14,13 +18,10 @@ use crate::broker_shared::{
     BROKER_PORTFOLIO_GROUPS_LIMIT_REACHED_ERROR_PREFIX,
     BROKER_PORTFOLIO_GROUPS_QUOTA_EXCEEDED_ERROR_PREFIX,
 };
-use crate::dpop::{DPOP_SESSION_KEY_RELOGIN_MESSAGE, SecureEnclaveKeyLocked};
 use crate::graphql::{BROKER_TRANSACTION_NOT_FOUND_ERROR_PREFIX, LOCAL_READ_ONLY_ERROR_PREFIX};
-use crate::session::{SESSION_CHANGED_RECOVERY, SessionChanged, SessionStorageError};
-use crate::trade_controls::{
-    LOCAL_TRADE_CONTROL_ISIN_DENIED_PREFIX, LOCAL_TRADE_CONTROL_ISIN_NOT_ALLOWED_PREFIX,
-    LOCAL_TRADE_CONTROL_ORDER_NOTIONAL_EXCEEDED_PREFIX,
-};
+use crate::platform::EXECUTABLE_NAME;
+use crate::platform::dpop::{SecureEnclaveKeyLocked, session_key_relogin_message};
+use crate::session::{SessionChanged, SessionStorageError, session_changed_recovery};
 
 const DEVICE_LOCKED_ERROR_CODE: &str = "device_locked";
 const DEVICE_LOCKED_ERROR_MESSAGE: &str = "The Mac is locked, so the Secure Enclave signing key cannot be used. Unlock the Mac and retry.";
@@ -114,8 +115,57 @@ pub fn user_error_message(err: &Error) -> String {
     sanitize_error_message(&full_error_text(err)).to_string()
 }
 
+#[derive(Debug)]
+struct LegacyHumanError(Error);
+
+impl std::fmt::Display for LegacyHumanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for LegacyHumanError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+// Root dispatch uses this for migrated commands whose human error contract
+// remains message-only with exit 1. Remove their adapters only when that
+// command's human error contract is deliberately changed.
+pub(crate) fn preserve_legacy_human_error(err: Error) -> Error {
+    Error::new(LegacyHumanError(err))
+}
+
 pub fn human_error_message(err: &Error) -> String {
+    let err = err
+        .downcast_ref::<LegacyHumanError>()
+        .map_or(err, |legacy| &legacy.0);
     sanitize_error_message(&format_error_chain_for_display(err)).to_string()
+}
+
+pub fn print_human_error(err: &Error) -> i32 {
+    eprintln!("Error: {}", human_error_message(err));
+    let Some(classified) = human_typed_diagnostic(err) else {
+        return 1;
+    };
+    for hint in classified.hints {
+        eprintln!("Hint: {hint}");
+    }
+    classified.exit_code
+}
+
+fn human_typed_diagnostic(err: &Error) -> Option<ClassifiedError> {
+    if err.is::<LegacyHumanError>() {
+        return None;
+    }
+    let has_diagnostic = err
+        .downcast_ref::<crate::diagnostic::Diagnostic>()
+        .is_some()
+        || err
+            .chain()
+            .any(|cause| cause.is::<crate::diagnostic::Diagnostic>());
+    has_diagnostic.then(|| classify_error(err))
 }
 
 fn concise_error_message(message: &str) -> String {
@@ -199,6 +249,64 @@ fn classify_clap_error(err: &ClapError) -> ClassifiedError {
     }
 }
 
+fn classify_auth_message(text: &str, lower: &str) -> Option<ClassifiedError> {
+    if text.contains("No active session") {
+        return Some(ClassifiedError {
+            code: "no_session",
+            exit_code: 20,
+            hints: vec![format!(
+                "Run '{EXECUTABLE_NAME} login' first to create a session."
+            )],
+        });
+    }
+
+    if text.contains(REFRESH_RELOGIN_REQUIRED_PREFIX) {
+        return Some(ClassifiedError {
+            code: "refresh_relogin_required",
+            exit_code: 20,
+            hints: vec![format!(
+                "Run '{EXECUTABLE_NAME} login' again to create a fresh session."
+            )],
+        });
+    }
+
+    if text.contains(&session_key_relogin_message()) {
+        return Some(ClassifiedError {
+            code: "refresh_relogin_required",
+            exit_code: 20,
+            hints: vec![format!(
+                "Run '{EXECUTABLE_NAME} login' again to create a fresh session."
+            )],
+        });
+    }
+
+    if lower.contains("grant type")
+        || lower.contains("unauthorized_client")
+        || lower.contains("unsupported_grant_type")
+    {
+        return Some(ClassifiedError {
+            code: "auth_grant_not_enabled",
+            exit_code: 20,
+            hints: vec![
+                "Enable required grants (Device Code, Refresh Token) for the OAuth app."
+                    .to_string(),
+            ],
+        });
+    }
+
+    None
+}
+
+fn local_read_only_error() -> ClassifiedError {
+    ClassifiedError {
+        code: "local_read_only",
+        exit_code: 10,
+        hints: vec![format!(
+            "Run `{EXECUTABLE_NAME} login` without `--local-read-only` to perform write operations."
+        )],
+    }
+}
+
 pub fn classify_error(err: &Error) -> ClassifiedError {
     // Durable refresh recovery defines the safe next action, even when its
     // final save failed with a typed storage error that normally advises login.
@@ -209,9 +317,28 @@ pub fn classify_error(err: &Error) -> ClassifiedError {
         return ClassifiedError {
             code: "refresh_retryable",
             exit_code: 30,
-            hints: vec![
-                "Retry the command. The rotated refresh token was saved locally.".to_string(),
-            ],
+            hints: vec!["Retry the command. The stored session was preserved.".to_string()],
+        };
+    }
+
+    // A failed recovery write requires login even when the underlying vault
+    // error would normally be classified as a storage configuration failure.
+    if err.chain().any(|cause| {
+        cause
+            .to_string()
+            .starts_with(REFRESH_RELOGIN_REQUIRED_PREFIX)
+    }) {
+        let hints = if session_storage_error_in_chain(err).is_some() {
+            vec![crate::session::file_storage_hint(
+                "the scalable-cli config.toml",
+            )]
+        } else {
+            vec![format!("Run '{EXECUTABLE_NAME} login' again.")]
+        };
+        return ClassifiedError {
+            code: "refresh_relogin_required",
+            exit_code: 20,
+            hints,
         };
     }
 
@@ -220,9 +347,9 @@ pub fn classify_error(err: &Error) -> ClassifiedError {
             SessionStorageError::SecretStoreUnavailable { .. } => ClassifiedError {
                 code: "secret_storage_unavailable",
                 exit_code: 20,
-                hints: vec![
-                    "Set `session_backend = \"file\"` under `[auth]` in the scalable-cli config.toml, then run 'sc login' again.".to_string(),
-                ],
+                hints: vec![crate::session::file_storage_hint(
+                    "the scalable-cli config.toml",
+                )],
             },
         };
     }
@@ -239,25 +366,29 @@ pub fn classify_error(err: &Error) -> ClassifiedError {
         return ClassifiedError {
             code: "session_changed",
             exit_code: 20,
-            hints: vec![SESSION_CHANGED_RECOVERY.to_string()],
+            hints: vec![session_changed_recovery()],
         };
     }
 
     let text = full_error_text(err);
     let lower = text.to_lowercase();
 
-    if text.contains(crate::fixed_term_projections::NOT_FOUND) {
+    // Typed feature diagnostics follow shared security/recovery checks,
+    // before legacy feature-text matching.
+    if let Some(diagnostic) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::diagnostic::Diagnostic>())
+    {
+        if text.contains(LOCAL_READ_ONLY_ERROR_PREFIX) {
+            return local_read_only_error();
+        }
+        if let Some(classified) = classify_auth_message(&text, &lower) {
+            return classified;
+        }
         return ClassifiedError {
-            code: "fixed_term_account_not_found",
-            exit_code: 10,
-            hints: vec!["Run `sc fixed-term list` and select an available account id.".into()],
-        };
-    }
-    if lower.contains("fixed-term response invalid:") {
-        return ClassifiedError {
-            code: "fixed_term_response_invalid",
-            exit_code: 30,
-            hints: vec!["Backend response did not match the Fixed-Term contract.".into()],
+            code: diagnostic.code,
+            exit_code: diagnostic.exit_code,
+            hints: diagnostic.hints.clone(),
         };
     }
 
@@ -277,10 +408,9 @@ pub fn classify_error(err: &Error) -> ClassifiedError {
         return ClassifiedError {
             code: "broker_context_missing",
             exit_code: 10,
-            hints: vec![
-                "Provide --portfolio-id or run `sc broker context select --portfolio-id ...`."
-                    .to_string(),
-            ],
+            hints: vec![format!(
+                "Provide --portfolio-id or run `{EXECUTABLE_NAME} broker context select --portfolio-id ...`."
+            )],
         };
     }
 
@@ -412,7 +542,9 @@ pub fn classify_error(err: &Error) -> ClassifiedError {
         return ClassifiedError {
             code: "savings_plan_submission_unknown",
             exit_code: 30,
-            hints: vec!["Do not retry the add command. Inspect `sc broker savings-plans` for the same account and portfolio first.".to_string()],
+            hints: vec![format!(
+                "Do not retry the add command. Inspect `{EXECUTABLE_NAME} broker savings-plans` for the same account and portfolio first."
+            )],
         };
     }
 
@@ -619,14 +751,7 @@ pub fn classify_error(err: &Error) -> ClassifiedError {
     }
 
     if text.contains(LOCAL_READ_ONLY_ERROR_PREFIX) {
-        return ClassifiedError {
-            code: "local_read_only",
-            exit_code: 10,
-            hints: vec![
-                "Run `sc login` without `--local-read-only` to perform write operations."
-                    .to_string(),
-            ],
-        };
+        return local_read_only_error();
     }
 
     if text.contains("CONFIRMATION_WARNING_VERSION_REQUIRED:") {
@@ -770,42 +895,8 @@ pub fn classify_error(err: &Error) -> ClassifiedError {
         };
     }
 
-    if text.contains("No active session") {
-        return ClassifiedError {
-            code: "no_session",
-            exit_code: 20,
-            hints: vec!["Run 'sc login' first to create a session.".to_string()],
-        };
-    }
-
-    if text.contains(REFRESH_RELOGIN_REQUIRED_PREFIX) {
-        return ClassifiedError {
-            code: "refresh_relogin_required",
-            exit_code: 20,
-            hints: vec!["Run 'sc login' again to create a fresh session.".to_string()],
-        };
-    }
-
-    if text.contains(DPOP_SESSION_KEY_RELOGIN_MESSAGE) {
-        return ClassifiedError {
-            code: "refresh_relogin_required",
-            exit_code: 20,
-            hints: vec!["Run 'sc login' again to create a fresh session.".to_string()],
-        };
-    }
-
-    if lower.contains("grant type")
-        || lower.contains("unauthorized_client")
-        || lower.contains("unsupported_grant_type")
-    {
-        return ClassifiedError {
-            code: "auth_grant_not_enabled",
-            exit_code: 20,
-            hints: vec![
-                "Enable required grants (Device Code, Refresh Token) for the OAuth app."
-                    .to_string(),
-            ],
-        };
+    if let Some(classified) = classify_auth_message(&text, &lower) {
+        return classified;
     }
 
     if lower.contains("failed to call graphql endpoint")
@@ -887,12 +978,136 @@ mod tests {
     use super::*;
     use anyhow::anyhow;
 
+    #[test]
+    fn legacy_human_errors_preserve_messages_and_exit_without_typed_hints() {
+        let error = Error::new(crate::diagnostic::Diagnostic::new(
+            "test_contract_invalid",
+            30,
+            "Invalid response",
+            vec!["Inspect the response.".into()],
+        ))
+        .context("Request failed");
+        let message = human_error_message(&error);
+        assert_eq!(human_typed_diagnostic(&error).unwrap().exit_code, 30);
+        let legacy = preserve_legacy_human_error(error);
+        assert_eq!(human_error_message(&legacy), message);
+        assert!(human_typed_diagnostic(&legacy).is_none());
+        assert_eq!(print_human_error(&legacy), 1);
+        assert!(
+            legacy
+                .chain()
+                .any(|cause| cause.is::<crate::diagnostic::Diagnostic>())
+        );
+    }
+
+    #[test]
+    fn neutral_diagnostics_survive_context_and_precede_legacy_text() {
+        let diagnostic = crate::diagnostic::Diagnostic::new(
+            "test_contract_invalid",
+            30,
+            "Broker input invalid: fixture",
+            vec!["Inspect the response.".into()],
+        );
+        let error = anyhow::Error::new(diagnostic).context("Request failed");
+        let classified = classify_error(&error);
+        assert_eq!(classified.code, "test_contract_invalid");
+        assert_eq!(classified.exit_code, 30);
+        assert_eq!(classified.hints, ["Inspect the response."]);
+    }
+
+    #[test]
+    fn fractional_sell_diagnostic_has_the_same_human_and_machine_recovery() {
+        let sellable = crate::broker::trade::SellQuantity::parse("2.5").unwrap();
+        let error = crate::broker::trade::resolve_sell_quantity(
+            "1.5",
+            "MUNC",
+            Some(&sellable),
+            Some(false),
+        )
+        .unwrap_err();
+        let classified = classify_error(&error);
+        let envelope = serde_json::to_value(classified_error_envelope(
+            "broker.trade.sell",
+            &user_error_message(&error),
+            &classified,
+        ))
+        .unwrap();
+        assert_eq!(classified.exit_code, 10);
+        assert_eq!(
+            envelope["error"]["code"],
+            "trade_fractional_sell_unsupported"
+        );
+        assert_eq!(envelope["error"]["message"], human_error_message(&error));
+        assert_eq!(human_typed_diagnostic(&error), Some(classified));
+        assert!(
+            envelope["hints"][0]
+                .as_str()
+                .unwrap()
+                .contains("new preview")
+        );
+        assert!(!envelope.to_string().contains("retry"));
+    }
+
+    #[test]
+    fn neutral_diagnostics_preserve_security_and_recovery_precedence() {
+        for (error, expected) in [
+            (locked_secure_enclave_error(), "device_locked"),
+            (anyhow!("{LOCAL_READ_ONLY_ERROR_PREFIX}"), "local_read_only"),
+            (
+                anyhow!("{REFRESH_RETRYABLE_PREFIX} retry safely"),
+                "refresh_retryable",
+            ),
+            (
+                anyhow::Error::new(SessionStorageError::secret_store_unavailable(
+                    keyring_core::Error::NoDefaultStore,
+                )),
+                "secret_storage_unavailable",
+            ),
+            (anyhow::Error::new(SessionChanged), "session_changed"),
+        ] {
+            let error = error.context(crate::diagnostic::Diagnostic::new(
+                "test_contract_invalid",
+                30,
+                "Fixture failed",
+                Vec::new(),
+            ));
+            assert_eq!(classify_error(&error).code, expected);
+            assert_eq!(human_typed_diagnostic(&error).unwrap().code, expected);
+        }
+    }
+
+    #[test]
+    fn legacy_feature_errors_keep_precedence_over_embedded_auth_text() {
+        for marker in [
+            "No active session",
+            REFRESH_RELOGIN_REQUIRED_PREFIX,
+            LOCAL_READ_ONLY_ERROR_PREFIX,
+            "unsupported_grant_type",
+        ] {
+            for (message, code, exit_code) in [
+                (
+                    format!("Broker input invalid: duplicate id '{marker}'"),
+                    "broker_input_invalid",
+                    10,
+                ),
+                (
+                    format!("SAVINGS_PLAN_SUBMISSION_UNKNOWN: {marker}"),
+                    "savings_plan_submission_unknown",
+                    30,
+                ),
+            ] {
+                let classified = classify_error(&anyhow!(message));
+                assert_eq!((classified.code, classified.exit_code), (code, exit_code));
+            }
+        }
+    }
+
     fn clap_error(kind: ErrorKind) -> ClapError {
         ClapError::raw(kind, "parse failed")
     }
 
     fn locked_secure_enclave_error() -> Error {
-        crate::dpop::map_secure_enclave_signing_error(-25308, "OSStatus error -25308")
+        crate::platform::dpop::map_secure_enclave_signing_error(-25308, "OSStatus error -25308")
             .context("Failed generating DPoP proof for GraphQL request")
     }
 
@@ -952,7 +1167,7 @@ mod tests {
 
     #[test]
     fn unmarked_secure_enclave_error_remains_internal_error() {
-        let err = crate::dpop::map_secure_enclave_signing_error(
+        let err = crate::platform::dpop::map_secure_enclave_signing_error(
             -25309,
             "native Secure Enclave signing failure",
         )
@@ -979,7 +1194,12 @@ mod tests {
         let c = classify_error(&err);
         assert_eq!(c.code, "no_session");
         assert_eq!(c.exit_code, 20);
-        assert_eq!(c.hints, vec!["Run 'sc login' first to create a session."]);
+        assert_eq!(
+            c.hints,
+            vec![format!(
+                "Run '{EXECUTABLE_NAME} login' first to create a session."
+            )]
+        );
     }
 
     #[test]
@@ -1194,7 +1414,7 @@ mod tests {
         assert_eq!(classified.exit_code, 30);
         assert_eq!(
             classified.hints,
-            vec!["Retry the command. The rotated refresh token was saved locally."]
+            vec!["Retry the command. The stored session was preserved."]
         );
     }
 
@@ -1208,7 +1428,9 @@ mod tests {
         assert_eq!(c.exit_code, 10);
         assert_eq!(
             c.hints,
-            vec!["Run `sc login` without `--local-read-only` to perform write operations."]
+            vec![format!(
+                "Run `{EXECUTABLE_NAME} login` without `--local-read-only` to perform write operations."
+            )]
         );
     }
 
@@ -1256,17 +1478,37 @@ mod tests {
         assert_eq!(c.code, "secret_storage_unavailable");
         assert_eq!(c.exit_code, 20);
         assert!(c.hints[0].contains("session_backend = \"file\""));
+        #[cfg(target_os = "windows")]
+        assert!(c.hints[0].contains("signing_key_backend = \"file\""));
+    }
+
+    #[test]
+    fn classify_failed_refresh_recovery_write_requires_relogin_before_storage_repair() {
+        let err = anyhow::Error::new(SessionStorageError::secret_store_unavailable(
+            keyring_core::Error::NoDefaultStore,
+        ))
+        .context(format!(
+            "{REFRESH_RELOGIN_REQUIRED_PREFIX} rotated token could not be saved"
+        ));
+        let classified = classify_error(&err);
+        assert_eq!(classified.code, "refresh_relogin_required");
+        assert_eq!(classified.exit_code, 20);
+        assert!(classified.hints[0].contains(&format!("{EXECUTABLE_NAME} login")));
+        #[cfg(target_os = "windows")]
+        assert!(classified.hints[0].contains("signing_key_backend = \"file\""));
     }
 
     #[test]
     fn classify_dpop_session_key_relogin_error() {
-        let err = anyhow!(crate::dpop::DPOP_SESSION_KEY_RELOGIN_MESSAGE);
+        let err = anyhow!(crate::platform::dpop::session_key_relogin_message());
         let c = classify_error(&err);
         assert_eq!(c.code, "refresh_relogin_required");
         assert_eq!(c.exit_code, 20);
         assert_eq!(
             c.hints,
-            vec!["Run 'sc login' again to create a fresh session."]
+            vec![format!(
+                "Run '{EXECUTABLE_NAME} login' again to create a fresh session."
+            )]
         );
     }
 
@@ -1286,11 +1528,15 @@ mod tests {
             assert_eq!(json["error"]["code"], "session_changed");
             assert_eq!(
                 json["hints"][0],
-                "Verify the active identity with 'sc whoami' and check the intended portfolio before rerunning the command."
+                format!(
+                    "Verify the active identity with '{EXECUTABLE_NAME} whoami' and check the intended portfolio before rerunning the command."
+                )
             );
             let human_message = human_error_message(&error);
             assert!(human_message.contains("Active session changed"));
-            assert!(human_message.contains("Verify the active identity with 'sc whoami'"));
+            assert!(human_message.contains(&format!(
+                "Verify the active identity with '{EXECUTABLE_NAME} whoami'"
+            )));
             assert!(human_message.contains("check the intended portfolio before rerunning"));
         }
     }
@@ -1519,18 +1765,20 @@ mod tests {
         let err = anyhow!("module load failed")
             .context("Failed to load PKCS#11 module")
             .context("Failed to load PKCS#11 DPoP key material")
-            .context(crate::dpop::DPOP_SESSION_KEY_RELOGIN_MESSAGE);
+            .context(crate::platform::dpop::session_key_relogin_message());
 
         assert_eq!(
             human_error_message(&err),
-            "The DPoP signing key for the current session is missing or changed; run 'sc login' again.\n\nCaused by:\n  Failed to load PKCS#11 DPoP key material\n  Failed to load PKCS#11 module\n  module load failed"
+            format!(
+                "The DPoP signing key for the current session is missing or changed; run '{EXECUTABLE_NAME} login' again.\n\nCaused by:\n  Failed to load PKCS#11 DPoP key material\n  Failed to load PKCS#11 module\n  module load failed"
+            )
         );
     }
 
     #[test]
     fn human_error_message_does_not_join_sentence_context_with_colon() {
         let err = anyhow!("inner failure").context(
-            "The DPoP signing key for the current session is missing or changed; run 'sc login' again.",
+            format!("The DPoP signing key for the current session is missing or changed; run '{EXECUTABLE_NAME} login' again."),
         );
 
         let message = human_error_message(&err);
@@ -1538,7 +1786,9 @@ mod tests {
         assert!(!message.contains(".:"));
         assert_eq!(
             message,
-            "The DPoP signing key for the current session is missing or changed; run 'sc login' again.\n\nCaused by:\n  inner failure"
+            format!(
+                "The DPoP signing key for the current session is missing or changed; run '{EXECUTABLE_NAME} login' again.\n\nCaused by:\n  inner failure"
+            )
         );
     }
 

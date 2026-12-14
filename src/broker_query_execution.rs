@@ -1,15 +1,21 @@
+use crate::broker::portfolios::project_accessible_broker_portfolios_response;
+use crate::broker::transactions::{
+    BROKER_TRANSACTIONS_QUERY, broker_transactions_variables_from_normalized,
+    normalize_broker_transactions_query_input, project_broker_transactions_response,
+};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
 use crate::active_session::load_active_session;
+use crate::active_session::resolve_active_env;
 use crate::broker_projections::project_broker_portfolio_chart_response;
 use crate::broker_queries::{
     BROKER_LATEST_STOP_PRICE_QUERY, BROKER_PORTFOLIO_CHART_QUERY, BrokerChartTarget,
     broker_portfolio_chart_variables, normalize_broker_chart_target,
 };
 use crate::broker_shared::{
-    broker_result_envelope, fingerprint_payload_for_transactions_input,
-    project_accessible_broker_portfolios_response, resolve_broker_ids, validated_broker_input,
+    broker_result_envelope, fingerprint_payload_for_transactions_input, resolve_broker_ids,
+    validated_broker_input,
 };
 use crate::config::AppConfig;
 use crate::graphql::execute_graphql;
@@ -17,26 +23,23 @@ use crate::helpers::{
     BROKER_CHART_QUERY, BROKER_DERIVATIVES_SEARCH_QUERY, BROKER_HOLDINGS_QUERY,
     BROKER_LIMITS_QUERY, BROKER_ORDER_VENUES_QUERY, BROKER_OVERVIEW_QUERY,
     BROKER_PRICE_ALERTS_QUERY, BROKER_QUOTE_QUERY, BROKER_SAVINGS_PLANS_QUERY, BROKER_SEARCH_QUERY,
-    BROKER_SECURITY_NEWS_QUERY, BROKER_TRANSACTION_DETAILS_QUERY, BROKER_TRANSACTIONS_QUERY,
-    BROKER_WATCHLIST_QUERY, broker_chart_variables, broker_derivatives_search_variables,
-    broker_holdings_variables, broker_limits_variables, broker_order_venues_variables,
-    broker_overview_variables, broker_price_alerts_variables, broker_quote_variables,
-    broker_savings_plans_variables, broker_search_variables, broker_transaction_details_variables,
-    broker_transactions_variables_from_normalized, broker_watchlist_variables,
-    normalize_broker_derivatives_search_query_input, normalize_broker_transactions_query_input,
-    project_broker_cash_breakdown_response, project_broker_chart_response,
-    project_broker_derivatives_search_response, project_broker_holdings_response,
-    project_broker_order_venues_response, project_broker_overview_response,
-    project_broker_price_alerts_response, project_broker_quote_response,
-    project_broker_savings_plans_response, project_broker_search_response,
-    project_broker_security_news_response, project_broker_transaction_details_response,
-    project_broker_transactions_response, project_broker_watchlist_response,
+    BROKER_SECURITY_NEWS_QUERY, BROKER_TRANSACTION_DETAILS_QUERY, BROKER_WATCHLIST_QUERY,
+    broker_chart_variables, broker_derivatives_search_variables, broker_holdings_variables,
+    broker_limits_variables, broker_order_venues_variables, broker_overview_variables,
+    broker_price_alerts_variables, broker_quote_variables, broker_savings_plans_variables,
+    broker_search_variables, broker_transaction_details_variables, broker_watchlist_variables,
+    normalize_broker_derivatives_search_query_input, project_broker_cash_breakdown_response,
+    project_broker_chart_response, project_broker_derivatives_search_response,
+    project_broker_holdings_response, project_broker_order_venues_response,
+    project_broker_overview_response, project_broker_price_alerts_response,
+    project_broker_quote_response, project_broker_savings_plans_response,
+    project_broker_search_response, project_broker_security_news_response,
+    project_broker_transaction_details_response, project_broker_watchlist_response,
 };
+use crate::identity::session_refresh::execute_with_refresh_retry;
 use crate::payload_fingerprint::checksum_for_payload;
-use crate::resolve_active_env;
 use crate::savings_plan_confirmation::inspect_and_clear_matching;
 use crate::session::SessionManager;
-use crate::session_refresh::execute_with_refresh_retry;
 
 pub(crate) fn execute_broker_portfolios(
     _args: crate::cli::BrokerPortfoliosArgs,
@@ -62,12 +65,13 @@ pub(crate) fn execute_broker_portfolios(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
                 &env_cfg.graphql_url,
                 token,
-                crate::broker_shared::RESOLVE_BROKER_IDS_QUERY,
+                crate::broker::portfolios::RESOLVE_BROKER_IDS_QUERY,
                 &variables,
                 Some("ResolveBrokerIds"),
                 access_context,
@@ -96,6 +100,7 @@ pub(crate) fn execute_broker_overview(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -106,6 +111,7 @@ pub(crate) fn execute_broker_overview(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -153,6 +159,7 @@ pub(crate) fn execute_broker_transactions(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -163,6 +170,7 @@ pub(crate) fn execute_broker_transactions(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -176,7 +184,7 @@ pub(crate) fn execute_broker_transactions(
             )
         },
     )?;
-    let mut projected = project_broker_transactions_response(&input, &response)?;
+    let mut projected = project_broker_transactions_response(&input, &response, &normalized_query)?;
 
     let normalized_input = variables.get("brokerInput").cloned().unwrap_or(Value::Null);
     let normalized_crypto_input = variables.get("cryptoInput").cloned().unwrap_or(Value::Null);
@@ -218,6 +226,7 @@ pub(crate) fn execute_broker_transaction_details(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -228,6 +237,7 @@ pub(crate) fn execute_broker_transaction_details(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -257,6 +267,7 @@ pub(crate) fn execute_broker_transaction_details(
             env,
             &env_cfg,
             &mut session,
+            access_context,
             dpop_options,
             |token| {
                 execute_graphql(
@@ -334,6 +345,7 @@ pub(crate) fn execute_broker_holdings(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -345,6 +357,7 @@ pub(crate) fn execute_broker_holdings(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -379,6 +392,7 @@ pub(crate) fn execute_broker_order_venues(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -388,6 +402,7 @@ pub(crate) fn execute_broker_order_venues(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -422,6 +437,7 @@ pub(crate) fn execute_broker_watchlist(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -433,6 +449,7 @@ pub(crate) fn execute_broker_watchlist(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -467,6 +484,7 @@ pub(crate) fn execute_broker_search(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -478,6 +496,7 @@ pub(crate) fn execute_broker_search(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -513,6 +532,7 @@ pub(crate) fn execute_broker_derivatives_search(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -523,6 +543,7 @@ pub(crate) fn execute_broker_derivatives_search(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -558,6 +579,7 @@ pub(crate) fn execute_broker_quote(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -570,6 +592,7 @@ pub(crate) fn execute_broker_quote(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -606,17 +629,25 @@ pub(crate) fn execute_broker_chart(
                          query: &str,
                          variables: &Value,
                          operation: &str| {
-        execute_with_refresh_retry(manager, env, &env_cfg, session, dpop_options, |token| {
-            execute_graphql(
-                &env_cfg.graphql_url,
-                token,
-                query,
-                variables,
-                Some(operation),
-                access_context,
-                dpop_options,
-            )
-        })
+        execute_with_refresh_retry(
+            manager,
+            env,
+            &env_cfg,
+            session,
+            access_context,
+            dpop_options,
+            |token| {
+                execute_graphql(
+                    &env_cfg.graphql_url,
+                    token,
+                    query,
+                    variables,
+                    Some(operation),
+                    access_context,
+                    dpop_options,
+                )
+            },
+        )
     };
     match target {
         BrokerChartTarget::Security { isin } => {
@@ -636,6 +667,7 @@ pub(crate) fn execute_broker_chart(
                 env,
                 &env_cfg,
                 &mut session,
+                access_context,
                 dpop_options,
                 portfolio_id.as_deref(),
             )?;
@@ -684,6 +716,7 @@ pub(crate) fn execute_broker_security_news(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -724,6 +757,7 @@ pub(crate) fn execute_broker_price_alerts(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         portfolio_id.as_deref(),
     )?;
@@ -734,6 +768,7 @@ pub(crate) fn execute_broker_price_alerts(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -768,6 +803,7 @@ pub(crate) fn execute_broker_cash_breakdown(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         args.portfolio_id.as_deref(),
     )?;
@@ -778,6 +814,7 @@ pub(crate) fn execute_broker_cash_breakdown(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -818,6 +855,7 @@ pub(crate) fn execute_broker_savings_plans(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         portfolio_id.as_deref(),
     )?;
@@ -828,6 +866,7 @@ pub(crate) fn execute_broker_savings_plans(
         env,
         &env_cfg,
         &mut session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -864,6 +903,7 @@ mod tests {
     use super::*;
     use mockito::{Matcher, Server};
 
+    use crate::broker::http_test_support::*;
     use crate::cli::{
         BrokerCashBreakdownArgs, BrokerChartArgs, BrokerChartTimeframe, BrokerDerivativeIssuer,
         BrokerDerivativeKnockoutSubcategory, BrokerDerivativeSortField, BrokerDerivativeSortOrder,
@@ -871,96 +911,7 @@ mod tests {
         BrokerOrderVenuesArgs, BrokerOverviewArgs, BrokerPortfoliosArgs, BrokerQuoteArgs,
         BrokerSearchArgs, BrokerTransactionDetailsArgs, BrokerTransactionsArgs,
     };
-    use crate::config::TargetEnv;
     use crate::machine::classify_error;
-    use crate::session::{LoginSource, Session, StoredSession};
-
-    struct EnvGuard {
-        key: &'static str,
-        original: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: String) -> Self {
-            let original = std::env::var(key).ok();
-            unsafe {
-                std::env::set_var(key, value);
-            }
-            Self { key, original }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.original {
-                Some(value) => unsafe {
-                    std::env::set_var(self.key, value);
-                },
-                None => unsafe {
-                    std::env::remove_var(self.key);
-                },
-            }
-        }
-    }
-
-    struct TestChannelGuard {
-        _override: crate::channel::TestEnvConfigOverrideGuard,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl TestChannelGuard {
-        fn for_server(server: &Server) -> Self {
-            let lock = crate::lock_test_env();
-            let env_cfg = crate::config::EnvConfig {
-                graphql_url: server.url(),
-                auth: crate::config::AuthConfig {
-                    issuer: "https://issuer.test".to_string(),
-                    audience: "https://audience.test".to_string(),
-                    client_id: "client-id".to_string(),
-                },
-            };
-            Self {
-                _lock: lock,
-                _override: crate::channel::TestEnvConfigOverrideGuard::set(env_cfg),
-            }
-        }
-    }
-
-    fn sample_session() -> Session {
-        Session {
-            access_token: "test-token".to_string(),
-            refresh_token: None,
-            id_token: None,
-            expires_at: Some(9_999_999_999),
-            person_id: "person-1".to_string(),
-            source: LoginSource::DeviceCode,
-        }
-    }
-
-    fn sample_stored_session(env: TargetEnv) -> StoredSession {
-        StoredSession {
-            env,
-            session: sample_session(),
-            dpop_jwk_thumbprint: Some(current_runtime_dpop_thumbprint()),
-            mode: None,
-            refresh_recovery_pending: false,
-        }
-    }
-
-    fn sample_config() -> AppConfig {
-        AppConfig {
-            auth: crate::config::RuntimeAuthConfig {
-                session_backend: crate::config::SessionBackendPreference::File,
-                signing_key_backend: crate::config::DpopKeyBackend::File,
-                pkcs11: None,
-            },
-            trade_controls: None,
-        }
-    }
-
-    fn expected_authorization_header() -> &'static str {
-        "DPoP test-token"
-    }
 
     fn sample_overview_args() -> BrokerOverviewArgs {
         BrokerOverviewArgs {
@@ -1064,22 +1015,6 @@ mod tests {
         }
     }
 
-    fn ensure_runtime_dpop_key(config: &AppConfig) {
-        crate::dpop::DpopKeyMaterial::load_or_create_for_options(
-            &crate::channel::current_dpop_runtime_options(config),
-        )
-        .expect("create runtime dpop key");
-    }
-
-    fn current_runtime_dpop_thumbprint() -> String {
-        crate::dpop::DpopKeyMaterial::load_existing_for_options(
-            &crate::channel::current_dpop_runtime_options(&sample_config()),
-        )
-        .expect("load runtime dpop key")
-        .jwk_thumbprint()
-        .expect("runtime dpop thumbprint")
-    }
-
     #[test]
     fn execute_broker_portfolios_returns_mcp_aligned_resolution_without_persisting_context() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1116,8 +1051,8 @@ mod tests {
                         "account": {
                             "id": "person-1",
                             "brokerPortfolios": [
-                                {"id": "portfolio-1"},
-                                {"id": "portfolio-1"}
+                                {"id": "portfolio-1", "configuration": "SINGLE"},
+                                {"id": "portfolio-1", "configuration": "SINGLE"}
                             ]
                         }
                     }
@@ -1178,7 +1113,7 @@ mod tests {
                     "data": {
                         "account": {
                             "id": "account-1",
-                            "brokerPortfolios": [{ "id": "portfolio-1" }]
+                            "brokerPortfolios": [{ "id": "portfolio-1", "configuration": "SINGLE" }]
                         }
                     }
                 }"#,
@@ -1451,6 +1386,71 @@ mod tests {
                 );
             }
             transactions_mock.assert();
+        }
+    }
+
+    #[test]
+    fn execute_broker_transactions_isolates_instrument_filters() {
+        for (isin, ticker, statuses, securities, crypto) in [
+            (Some("US0378331005"), None, vec![], true, false),
+            (None, Some("btc"), vec![], false, true),
+            (Some("US0378331005"), Some("btc"), vec![], true, true),
+            (None, None, vec![], true, true),
+            (None, Some("btc"), vec!["created"], false, false),
+            (None, Some("btc"), vec!["created", "filled"], false, true),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let mut server = Server::new();
+            let _channel_guard = TestChannelGuard::for_server(&server);
+            let _cfg_guard =
+                EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().to_string());
+            let config = sample_config();
+            ensure_runtime_dpop_key(&config);
+            let mut sessions = SessionManager::new(&config).expect("sessions");
+            sessions
+                .save_active(&sample_stored_session(crate::channel::current_env()))
+                .expect("save");
+            let mut args = sample_transactions_args();
+            args.isin = isin.map(str::to_string);
+            args.crypto_ticker = ticker.map(str::to_string);
+            args.status = statuses.into_iter().map(str::to_string).collect();
+            let mut portfolio = json!({});
+            if securities {
+                portfolio["moreTransactions"] = json!({"cursor": "securities-next", "total": 2,
+                    "transactions": [{"__typename": "BrokerSecurityTransactionSummary", "id": "security-1", "isin": "US0378331005"}]});
+            }
+            if crypto {
+                portfolio["crypto"] = json!({"moreTransactions": {"cursor": "crypto-next", "total": 3,
+                    "transactions": [{"__typename": "CryptoSecurityTransactionSummary", "id": "crypto-1", "ticker": "BTC"}]}});
+            }
+            let request = server.mock("POST", "/")
+                .match_body(Matcher::PartialJson(json!({"operation_name": "BrokerTransactions", "variables": {
+                    "includeSecurities": securities, "includeCrypto": crypto,
+                    "brokerInput": {"isin": isin, "cursor": "cursor-123"},
+                    "cryptoInput": {"coin": ticker.map(str::to_ascii_uppercase), "cursor": "crypto-cursor-123"}
+                }})))
+                .with_header("content-type", "application/json")
+                .with_body(json!({"data": {"account": {"brokerPortfolio": portfolio}}}).to_string())
+                .expect(1).create();
+            let payload =
+                execute_broker_transactions(args, &config, &mut sessions).expect("transactions");
+            let result = &payload["result"];
+            for (stream, included, id, cursor, total) in [
+                (result, securities, "security-1", "securities-next", 2),
+                (&result["crypto"], crypto, "crypto-1", "crypto-next", 3),
+            ] {
+                assert_eq!(stream["count"], usize::from(included));
+                if included {
+                    assert_eq!(stream["items"][0]["id"], id);
+                    assert_eq!(stream["cursor"], cursor);
+                    assert_eq!(stream["total"], total);
+                } else {
+                    assert_eq!(stream["items"], json!([]));
+                    assert!(stream["cursor"].is_null());
+                    assert!(stream["total"].is_null());
+                }
+            }
+            request.assert();
         }
     }
 
@@ -2402,7 +2402,7 @@ mod tests {
             let discovery = server.mock("POST", "/")
                 .match_body(Matcher::PartialJson(json!({"operation_name": "ResolveBrokerIds", "variables": {"id": "person-1"}})))
                 .with_header("content-type", "application/json")
-                .with_body(json!({"data": {"account": {"id": "resolved-account", "brokerPortfolios": [{"id": "portfolio-1"}]}}}).to_string())
+                .with_body(json!({"data": {"account": {"id": "resolved-account", "brokerPortfolios": [{"id": "portfolio-1", "configuration": "SINGLE"}]}}}).to_string())
                 .expect(usize::from(!selected && explicit.is_none())).create();
             let chart = server.mock("POST", "/")
                 .match_header("authorization", expected_authorization_header())
@@ -2436,7 +2436,10 @@ mod tests {
 
     #[test]
     fn portfolio_chart_execution_reports_missing_or_ambiguous_context() {
-        for candidates in [json!([]), json!([{"id": "p1"}, {"id": "p2"}])] {
+        for candidates in [
+            json!([]),
+            json!([{"id": "p1", "configuration": "SINGLE"}, {"id": "p2", "configuration": "SINGLE"}]),
+        ] {
             let tmp = tempfile::tempdir().expect("tempdir");
             let mut server = Server::new();
             let _channel_guard = TestChannelGuard::for_server(&server);

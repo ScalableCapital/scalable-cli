@@ -6,7 +6,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 
-use crate::dpop::{DPOP_SESSION_KEY_RELOGIN_MESSAGE, DpopKeyMaterial, DpopRuntimeOptions};
+use crate::platform::dpop::{DpopKeyMaterial, DpopRuntimeOptions, session_key_relogin_message};
 use crate::session::SessionMode;
 use crate::transport_security::{
     RUNTIME_HTTP_TIMEOUT, build_blocking_client_https_only_with_timeout, validate_https_url,
@@ -66,7 +66,7 @@ pub struct Login2faState {
 impl GraphqlDpopContext {
     fn from_runtime_options(options: &DpopRuntimeOptions) -> Result<Self> {
         let key_material = DpopKeyMaterial::load_existing_for_options(options)
-            .context(DPOP_SESSION_KEY_RELOGIN_MESSAGE)?;
+            .with_context(session_key_relogin_message)?;
         Ok(Self { key_material })
     }
 
@@ -419,6 +419,7 @@ fn broker_graphql_application_error_message(
             "BrokerCreatePortfolioGroup"
             | "BrokerUpdatePortfolioGroup"
             | "BrokerDeletePortfolioGroup"
+            | "BrokerReorderPortfolioGroups"
             | "BrokerAssignPortfolioGroupItems"
             | "BrokerUnassignPortfolioGroupItems",
         ) => portfolio_groups_graphql_application_error_message(
@@ -666,11 +667,18 @@ mutation Start2faOnLogin($input: Start2faOnLoginInput!) {
 }
 "#;
 
+    let device_type = match std::env::consts::OS {
+        "macos" => "macOS",
+        "linux" => "Linux",
+        "windows" => "Windows",
+        os => os,
+    };
+
     let data = execute_graphql(
         endpoint,
         token,
         mutation,
-        &json!({ "input": { "userId": user_id, "deviceName": "CLI", "deviceType": "CLI" } }),
+        &json!({ "input": { "userId": user_id, "deviceName": "CLI", "deviceType": device_type } }),
         Some("Start2faOnLogin"),
         GraphqlAccessContext::default(),
         dpop_options,
@@ -723,7 +731,7 @@ mutation Validate2faOnLogin($input: Validate2faOnLoginInput!) {
 mod tests {
     use super::*;
     use crate::config::DpopKeyBackend;
-    use crate::dpop::DpopKeyMaterial;
+    use crate::platform::dpop::DpopKeyMaterial;
     use mockito::Matcher;
     use mockito::Matcher::PartialJson;
     use mockito::Server;
@@ -1114,7 +1122,7 @@ mod tests {
         )
         .expect_err("missing dpop key should fail before graphql request");
 
-        assert_eq!(err.to_string(), DPOP_SESSION_KEY_RELOGIN_MESSAGE);
+        assert_eq!(err.to_string(), session_key_relogin_message());
     }
 
     #[test]
@@ -1388,6 +1396,7 @@ mod tests {
 
         for operation_name in [
             "BrokerCreatePortfolioGroup",
+            "BrokerReorderPortfolioGroups",
             "BrokerAssignPortfolioGroupItems",
             "BrokerUnassignPortfolioGroupItems",
         ] {

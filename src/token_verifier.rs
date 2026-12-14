@@ -517,7 +517,7 @@ Avd7QBCxvqXU+7acaZ2xxaV4
         encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &jsonwebtoken::EncodingKey::from_secret(b"secret"),
+            &EncodingKey::from_secret(b"secret").expect("test HMAC key"),
         )
         .expect("hs256 token")
     }

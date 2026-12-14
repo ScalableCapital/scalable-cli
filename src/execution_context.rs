@@ -284,11 +284,7 @@ fn usage_command_name(error: &ClapError) -> Option<String> {
         .map(str::trim)?;
 
     let mut command_parts = Vec::new();
-    for token in tokens
-        .split_whitespace()
-        .skip_while(|token| *token != "sc")
-        .skip(1)
-    {
+    for token in tokens.split_whitespace().skip(1) {
         if token.starts_with('[') || token.starts_with('<') || token.starts_with('-') {
             break;
         }
@@ -387,6 +383,23 @@ mod tests {
         let error = parse_error(&["sc", "broker", "bogus"]);
         let context = ParseFailureContext::from_raw_args_and_error(&args, &error);
         assert!(!context.requests_machine_output());
+    }
+
+    #[test]
+    fn usage_attribution_accepts_platform_executable_names() {
+        for executable in ["sc", "scalable-cli.exe"] {
+            let mut error = ClapError::raw(ErrorKind::MissingRequiredArgument, "missing argument");
+            error.insert(
+                ContextKind::Usage,
+                ContextValue::StyledStr(
+                    format!("Usage: {executable} broker context select --portfolio-id <ID>").into(),
+                ),
+            );
+            assert_eq!(
+                usage_command_name(&error).as_deref(),
+                Some("broker.context.select")
+            );
+        }
     }
 
     #[test]

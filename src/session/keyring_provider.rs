@@ -59,7 +59,31 @@ fn init_state() -> &'static Mutex<InitState> {
 
 pub(crate) fn entry(service: &str, user: &str) -> Result<Entry> {
     ensure_default_store()?;
+    #[cfg(target_os = "windows")]
+    {
+        Entry::new_with_modifiers(
+            service,
+            user,
+            &std::collections::HashMap::from([("persistence", "Local")]),
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
     Entry::new(service, user)
+}
+
+// Windows' password API converts to UTF-16. The blob API retains the full
+// 2,560-byte budget for compact UTF-8 session JSON.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn set_utf8_secret(entry: &Entry, value: &str) -> Result<()> {
+    super::validate_windows_secret_size(value)?;
+    entry.set_secret(value.as_bytes())
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn get_utf8_secret(entry: &Entry) -> Result<String> {
+    // Do not return BadEncoding: its error contains the secret bytes.
+    String::from_utf8(entry.get_secret()?)
+        .map_err(|_| Error::BadStoreFormat("Stored credential is not valid UTF-8".to_string()))
 }
 
 fn ensure_default_store() -> Result<()> {
@@ -133,9 +157,15 @@ fn build_platform_store() -> Result<Arc<CredentialStore>> {
         return Ok(store);
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        let store: Arc<CredentialStore> = windows_native_keyring_store::Store::new()?;
+        return Ok(store);
+    }
+
     #[allow(unreachable_code)]
     Err(Error::NotSupportedByStore(
-        "OS secret storage is only supported on macOS and Linux".to_string(),
+        "OS secret storage is only supported on macOS, Linux, and Windows".to_string(),
     ))
 }
 
@@ -215,6 +245,89 @@ mod tests {
     fn counting_failing_store_factory() -> Result<Arc<CredentialStore>> {
         FAILING_FACTORY_CALLS.fetch_add(1, Ordering::SeqCst);
         failing_store_factory()
+    }
+
+    fn mock_entry() -> Entry {
+        use keyring_core::api::CredentialStoreApi;
+        keyring_core::mock::Store::new()
+            .unwrap()
+            .build("test", "test", None)
+            .unwrap()
+    }
+
+    #[test]
+    fn utf8_secret_roundtrips_at_the_windows_limit() {
+        let entry = mock_entry();
+        let value = "é".repeat(1_280);
+        set_utf8_secret(&entry, &value).expect("2560-byte value");
+        assert_eq!(entry.get_secret().unwrap(), value.as_bytes());
+        assert_eq!(get_utf8_secret(&entry).unwrap(), value);
+        entry.delete_credential().unwrap();
+        assert!(matches!(get_utf8_secret(&entry), Err(Error::NoEntry)));
+    }
+
+    #[test]
+    fn oversized_write_preserves_the_existing_secret() {
+        let entry = mock_entry();
+        set_utf8_secret(&entry, "existing").unwrap();
+        let err = set_utf8_secret(&entry, &"x".repeat(2_561)).expect_err("too large");
+        assert!(err.to_string().contains("2560 bytes"));
+        assert_eq!(get_utf8_secret(&entry).unwrap(), "existing");
+    }
+
+    #[test]
+    fn invalid_utf8_does_not_expose_secret_bytes_in_errors() {
+        let entry = mock_entry();
+        entry
+            .set_secret(&[0xff, b's', b'e', b'c', b'r', b'e', b't'])
+            .unwrap();
+        let err = get_utf8_secret(&entry).expect_err("invalid UTF-8");
+        assert!(matches!(err, Error::BadStoreFormat(_)));
+        assert_eq!(
+            err.to_string(),
+            "Store data is malformed: Stored credential is not valid UTF-8"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires an interactive Windows user with Credential Manager access"]
+    fn native_windows_credential_roundtrip() {
+        use keyring_core::api::CredentialStoreApi;
+        let service = format!(
+            "scalable-cli-test-{}-{}",
+            std::process::id(),
+            crate::auth::current_epoch_seconds()
+        );
+        let store = windows_native_keyring_store::Store::new().unwrap();
+        let modifiers = std::collections::HashMap::from([("persistence", "Local")]);
+        let entry = store.build(&service, "session", Some(&modifiers)).unwrap();
+        let key = store
+            .build(&service, "signing-key", Some(&modifiers))
+            .unwrap();
+        struct Cleanup(Vec<Entry>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for entry in &self.0 {
+                    let _ = entry.delete_credential();
+                }
+            }
+        }
+        let entries = Cleanup(vec![entry, key]);
+        let entry = &entries.0[0];
+        let key = &entries.0[1];
+        set_utf8_secret(key, "test-private-key").unwrap();
+        let value = "x".repeat(2_560);
+        set_utf8_secret(entry, &value).unwrap();
+        assert_eq!(get_utf8_secret(entry).unwrap(), value);
+        assert_eq!(entry.get_attributes().unwrap()["persistence"], "Local");
+        assert!(set_utf8_secret(entry, &"x".repeat(2_561)).is_err());
+        assert_eq!(get_utf8_secret(entry).unwrap(), value);
+        set_utf8_secret(entry, "replacement").unwrap();
+        assert_eq!(get_utf8_secret(entry).unwrap(), "replacement");
+        entry.delete_credential().unwrap();
+        assert!(matches!(get_utf8_secret(entry), Err(Error::NoEntry)));
+        assert_eq!(get_utf8_secret(key).unwrap(), "test-private-key");
     }
 
     #[test]

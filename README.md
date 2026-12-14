@@ -65,6 +65,12 @@ such as Debian 12 (`glibc 2.36`), cannot run these binaries. Official release
 artifacts do not support musl-based distributions such as Alpine. Building
 from source on an older distribution is a workaround.
 
+### Windows
+
+Download the Windows x64 ZIP from the
+[latest release](https://github.com/ScalableCapital/scalable-cli/releases).
+See the [Windows guide](public-docs/windows.md) for verification and setup.
+
 ### Provenance and verification
 
 Official Scalable-distributed binaries are the GitHub release assets and
@@ -83,10 +89,11 @@ sc --help
 
 ### Build from source
 
-Build the production-channel binary with a Rust toolchain:
+Build with a Rust toolchain:
 
 ```bash
-cargo build --locked --release --features channel-prod --bin sc
+cargo build --locked --release --bin sc
+cargo test --locked
 target/release/sc --version
 target/release/sc --help
 ```
@@ -111,7 +118,7 @@ sc broker overview --json
 browser rather than via an AI agent.
 
 For a locally enforced read-only session, use `sc login --local-read-only`.
-This blocks CLI write commands locally; it does not restrict backend token
+This blocks CLI write commands locally. It does not restrict backend token
 permissions. See [Local read-only mode](public-docs/configuration.md#local-read-only-mode).
 
 ### Refresh recovery
@@ -119,7 +126,7 @@ permissions. See [Local read-only mode](public-docs/configuration.md#local-read-
 Once the rotated refresh token has been saved locally, temporary issuer
 verification failures or failures saving the final verified session can be
 retried. In `--json` mode these are reported as
-`refresh_retryable` with exit code `30`; retry the same command. A response
+`refresh_retryable` with exit code `30`. Retry the same command. A response
 whose token fails local signature or claim validation still requires `sc login`.
 
 ## Common commands
@@ -154,8 +161,8 @@ history. See [Portfolio and market data](public-docs/commands.md#portfolio-and-m
 for timeframes and output details.
 
 `cash-breakdown` distinguishes `cash_balance`, buying power with and without
-credit, `available_credit_line`, and `loaned`. Unavailable values are `null`;
-do not interpret them as zero. See [Cash and buying power](public-docs/commands.md#cash-and-buying-power).
+credit, `available_credit_line`, and `loaned`. Unavailable values are `null`.
+Do not interpret them as zero. See [Cash and buying power](public-docs/commands.md#cash-and-buying-power).
 
 See the [command reference](public-docs/commands.md) for full examples, filters,
 account coverage, portfolio groups, derivatives, alerts, and savings-plan changes.
@@ -179,7 +186,7 @@ sc broker trade buy --isin US0378331005 --amount 500 --order-type market \
 ```
 
 Supported order types are `market`, `limit`, `stop`, and `stop-limit`.
-Stop-limit orders require both `--stop-price` and `--limit-price`; see the
+Stop-limit orders require both `--stop-price` and `--limit-price`. See the
 [trading examples](public-docs/commands.md#trading).
 
 Trade confirmation IDs expire after 15 minutes. If the preview requires an
@@ -203,7 +210,7 @@ interaction.
 - **Session limits:** access tokens last 20 minutes and refresh automatically.
   Authenticated requests, including reads, reset a 24-hour idle timeout. A new
   interactive login is required after at most seven days from the original login.
-- **Rate limits:** limits vary by operation and can change; fixed thresholds
+- **Rate limits:** limits vary by operation and can change. Fixed thresholds
   are not published. Rate-limited backend requests are not automatically retried.
   Respect retry guidance and check trade outcomes before retrying submissions.
 - **JSON compatibility:** compatibility across releases is not guaranteed.
@@ -219,9 +226,13 @@ revocation, rate-limit errors, JSON handling, and upgrade guidance.
 - macOS: `~/.config/scalable-cli/config.toml`
 - Linux: `$XDG_CONFIG_HOME/scalable-cli/config.toml` when `XDG_CONFIG_HOME` is
   set, otherwise `~/.config/scalable-cli/config.toml`
+- Windows: `%LOCALAPPDATA%\scalable-cli\config.toml` (fallback:
+  `%USERPROFILE%\AppData\Local\scalable-cli\config.toml`)
 
-Sessions default to `keyring` on macOS and Linux. Signing keys default to
-`secure_enclave` on macOS and `file` on Linux.
+Sessions default to `keyring` on macOS, Linux, and Windows. Signing keys default
+to `secure_enclave` on macOS, `file` on Linux, and `tpm` on Windows. See
+[Windows credential storage](public-docs/configuration.md#windows-credential-storage)
+for hardware requirements and alternatives.
 
 On a Linux server or container without Secret Service, use file-based session
 storage by adding this to `config.toml`:
@@ -231,8 +242,8 @@ storage by adding this to `config.toml`:
 session_backend = "file"
 ```
 
-Then run `sc login` and `sc whoami`. Session secrets are stored in local files;
-keep them private to the Unix account running the CLI. Prefer keyring-backed
+Then run `sc login` and `sc whoami`. Session secrets are stored in local files.
+Keep them private to the Unix account running the CLI. Prefer keyring-backed
 storage where available.
 
 See [Configuration](public-docs/configuration.md) for backend options, local
@@ -245,7 +256,7 @@ read-only mode, trade controls, PKCS#11, and dedicated Unix-user setups.
 | [Command reference](public-docs/commands.md) | Command examples, product behavior, trading, and recovery |
 | [Automation](public-docs/automation.md) | Session limits, rate limits, JSON, and upgrades |
 | [Configuration](public-docs/configuration.md) | Storage, local controls, and advanced setups |
-| [Verify release artifacts](public-docs/verify-releases.md) | Provenance, signed checksums, and macOS verification |
+| [Verify release artifacts](public-docs/verify-releases.md) | Provenance and platform verification |
 
 ### Help
 

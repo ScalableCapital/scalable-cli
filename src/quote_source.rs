@@ -40,15 +40,17 @@ pub(crate) fn validate_quote_tick(tick: &Value) -> Result<(), &'static str> {
     let has_prices = ["midPrice", "askPrice", "bidPrice"]
         .iter()
         .any(|field| tick.get(field).is_some_and(|value| !value.is_null()));
-    if has_prices
-        && !matches!(
-            tick.get("venue").and_then(Value::as_str),
-            Some("MUNC" | "SEIX" | "XVES")
-        )
-    {
-        return Err("quote venue is missing or unsupported");
+    if has_prices {
+        validate_quote_venue(tick.get("venue").and_then(Value::as_str))?;
     }
     Ok(())
+}
+
+pub(crate) fn validate_quote_venue(venue: Option<&str>) -> Result<(), &'static str> {
+    match venue {
+        Some("MUNC" | "SEIX" | "XVES") => Ok(()),
+        _ => Err("quote venue is missing or unsupported"),
+    }
 }
 
 #[cfg(test)]

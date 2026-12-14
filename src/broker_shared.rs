@@ -1,25 +1,16 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use crate::broker::portfolios::{RESOLVE_BROKER_IDS_QUERY, normalize_portfolio_ids};
 use crate::broker_context::load_context as load_broker_context;
 use crate::config::{EnvConfig, TargetEnv};
-use crate::dpop::DpopRuntimeOptions;
 use crate::graphql::{GraphqlAccessContext, execute_graphql};
 use crate::helpers::BrokerInput;
+use crate::identity::session_refresh::execute_with_refresh_retry;
 use crate::payload_fingerprint::input_fingerprint_payload;
+use crate::platform::EXECUTABLE_NAME;
+use crate::platform::dpop::DpopRuntimeOptions;
 use crate::session::{Session, SessionManager};
-use crate::session_refresh::execute_with_refresh_retry;
-
-pub(crate) const RESOLVE_BROKER_IDS_QUERY: &str = r#"
-query ResolveBrokerIds($id: ID!) {
-  account(id: $id) {
-    id
-    brokerPortfolios {
-      id
-    }
-  }
-}
-"#;
 
 pub(crate) const BROKER_PORTFOLIO_GROUP_NOT_FOUND_ERROR_PREFIX: &str =
     "Broker portfolio group not found:";
@@ -64,58 +55,12 @@ pub(crate) fn broker_result_envelope(ids: &ResolvedBrokerIds, result: Value) -> 
     })
 }
 
-pub(crate) fn project_accessible_broker_portfolios_response(response: &Value) -> Result<Value> {
-    let account = response
-        .get("account")
-        .and_then(Value::as_object)
-        .ok_or_else(|| anyhow::anyhow!("Broker response invalid: missing account"))?;
-    let broker_portfolios = account
-        .get("brokerPortfolios")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            anyhow::anyhow!("Broker response invalid: missing account.brokerPortfolios")
-        })?;
-
-    let portfolio_ids = broker_portfolios
-        .iter()
-        .map(|portfolio| {
-            portfolio
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Broker response invalid: account.brokerPortfolios[].id must be a string"
-                    )
-                })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let portfolio_ids = normalize_portfolio_ids(portfolio_ids);
-
-    let (status, auto_resolved_portfolio_id) = match portfolio_ids.as_slice() {
-        [] => ("none_available", None),
-        [portfolio_id] => ("auto_resolved", Some(portfolio_id.clone())),
-        _ => ("selection_required", None),
-    };
-    let portfolios = portfolio_ids
-        .into_iter()
-        .map(|portfolio_id| json!({ "portfolio_id": portfolio_id }))
-        .collect::<Vec<_>>();
-
-    Ok(json!({
-        "portfolios": portfolios,
-        "resolution": {
-            "status": status,
-            "auto_resolved_portfolio_id": auto_resolved_portfolio_id,
-        },
-    }))
-}
-
 pub(crate) fn resolve_broker_ids(
     session_manager: &mut SessionManager,
     env: TargetEnv,
     env_cfg: &EnvConfig,
     session: &mut Session,
+    access_context: GraphqlAccessContext,
     dpop_options: &DpopRuntimeOptions,
     explicit_portfolio_id: Option<&str>,
 ) -> Result<ResolvedBrokerIds> {
@@ -159,6 +104,7 @@ pub(crate) fn resolve_broker_ids(
         env,
         env_cfg,
         session,
+        access_context,
         dpop_options,
         |token| {
             execute_graphql(
@@ -167,7 +113,7 @@ pub(crate) fn resolve_broker_ids(
                 RESOLVE_BROKER_IDS_QUERY,
                 &json!({ "id": account_id }),
                 Some("ResolveBrokerIds"),
-                GraphqlAccessContext::default(),
+                access_context,
                 dpop_options,
             )
         },
@@ -183,17 +129,7 @@ pub(crate) fn resolve_broker_ids(
     }
 
     if portfolio_id.is_none() {
-        let candidates = resolve_response
-            .get("account")
-            .and_then(|v| v.get("brokerPortfolios"))
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.get("id").and_then(Value::as_str))
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-            })
+        let candidates = crate::broker::portfolios::personal_portfolio_ids(&resolve_response)
             .unwrap_or_default();
         portfolio_id = resolve_portfolio_id_from_candidates(candidates)?;
         if let Some(resolved) = portfolio_id {
@@ -203,7 +139,7 @@ pub(crate) fn resolve_broker_ids(
     }
 
     let portfolio_id = portfolio_id.with_context(|| {
-        "Unable to resolve broker portfolio id. Provide --portfolio-id or set one via `sc broker context select --portfolio-id ...`"
+        format!("Unable to resolve broker portfolio id. Provide --portfolio-id or set one via `{EXECUTABLE_NAME} broker context select --portfolio-id ...`")
     })?;
 
     Ok(ResolvedBrokerIds {
@@ -214,17 +150,6 @@ pub(crate) fn resolve_broker_ids(
     })
 }
 
-fn normalize_portfolio_ids(portfolio_ids: Vec<String>) -> Vec<String> {
-    let mut portfolio_ids = portfolio_ids
-        .into_iter()
-        .map(|portfolio_id| portfolio_id.trim().to_string())
-        .filter(|portfolio_id| !portfolio_id.is_empty())
-        .collect::<Vec<_>>();
-    portfolio_ids.sort();
-    portfolio_ids.dedup();
-    portfolio_ids
-}
-
 fn resolve_portfolio_id_from_candidates(candidates: Vec<String>) -> Result<Option<String>> {
     let candidates = normalize_portfolio_ids(candidates);
 
@@ -232,7 +157,7 @@ fn resolve_portfolio_id_from_candidates(candidates: Vec<String>) -> Result<Optio
         0 => Ok(None),
         1 => Ok(candidates.into_iter().next()),
         _ => bail!(
-            "Unable to resolve broker portfolio id: multiple portfolios found [{}]. Provide --portfolio-id or set one via `sc broker context select --portfolio-id ...`",
+            "Unable to resolve broker portfolio id: multiple portfolios found [{}]. Provide --portfolio-id or set one via `{EXECUTABLE_NAME} broker context select --portfolio-id ...`",
             candidates.join(", ")
         ),
     }
@@ -243,77 +168,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accessible_broker_portfolios_reports_none_available() {
-        let projected = project_accessible_broker_portfolios_response(&json!({
-            "account": {
-                "id": "person-1",
-                "brokerPortfolios": [],
-            }
-        }))
-        .expect("project accessible portfolios");
-
-        assert_eq!(projected["portfolios"], json!([]));
-        assert_eq!(projected["resolution"]["status"], "none_available");
-        assert_eq!(
-            projected["resolution"]["auto_resolved_portfolio_id"],
-            Value::Null
-        );
-    }
-
-    #[test]
-    fn accessible_broker_portfolios_auto_resolves_one_distinct_id() {
-        let projected = project_accessible_broker_portfolios_response(&json!({
-            "account": {
-                "id": "person-1",
-                "brokerPortfolios": [
-                    {"id": " portfolio-1 "},
-                    {"id": "portfolio-1"},
-                    {"id": ""},
-                ],
-            }
-        }))
-        .expect("project accessible portfolios");
-
-        assert_eq!(
-            projected["portfolios"],
-            json!([{"portfolio_id": "portfolio-1"}])
-        );
-        assert_eq!(projected["resolution"]["status"], "auto_resolved");
-        assert_eq!(
-            projected["resolution"]["auto_resolved_portfolio_id"],
-            "portfolio-1"
-        );
-    }
-
-    #[test]
-    fn accessible_broker_portfolios_requires_selection_for_multiple_ids() {
-        let projected = project_accessible_broker_portfolios_response(&json!({
-            "account": {
-                "id": "person-1",
-                "brokerPortfolios": [
-                    {"id": "portfolio-2"},
-                    {"id": "portfolio-1"},
-                    {"id": "portfolio-2"},
-                ],
-            }
-        }))
-        .expect("project accessible portfolios");
-
-        assert_eq!(
-            projected["portfolios"],
-            json!([
-                {"portfolio_id": "portfolio-1"},
-                {"portfolio_id": "portfolio-2"},
-            ])
-        );
-        assert_eq!(projected["resolution"]["status"], "selection_required");
-        assert_eq!(
-            projected["resolution"]["auto_resolved_portfolio_id"],
-            Value::Null
-        );
-    }
-
-    #[test]
     fn broker_portfolio_resolution_normalizes_whitespace_equivalent_duplicates() {
         let resolved = resolve_portfolio_id_from_candidates(vec![
             " portfolio-1 ".to_string(),
@@ -322,44 +176,5 @@ mod tests {
         .expect("resolve portfolio id");
 
         assert_eq!(resolved.as_deref(), Some("portfolio-1"));
-    }
-
-    #[test]
-    fn accessible_broker_portfolios_rejects_malformed_upstream_shapes() {
-        let cases = [
-            (json!({"account": null}), "missing account"),
-            (
-                json!({"account": {"id": "person-1"}}),
-                "missing account.brokerPortfolios",
-            ),
-            (
-                json!({
-                    "account": {
-                        "id": "person-1",
-                        "brokerPortfolios": {"id": "portfolio-1"},
-                    }
-                }),
-                "missing account.brokerPortfolios",
-            ),
-            (
-                json!({
-                    "account": {
-                        "id": "person-1",
-                        "brokerPortfolios": [{"id": 123}],
-                    }
-                }),
-                "account.brokerPortfolios[].id must be a string",
-            ),
-        ];
-
-        for (response, expected_message) in cases {
-            let error = project_accessible_broker_portfolios_response(&response)
-                .expect_err("malformed upstream response should fail closed");
-            assert!(error.to_string().contains(expected_message));
-            assert_eq!(
-                crate::machine::classify_error(&error).code,
-                "broker_response_invalid"
-            );
-        }
     }
 }

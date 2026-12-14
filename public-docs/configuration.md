@@ -19,14 +19,57 @@ signing_key_backend = "secure_enclave"
 
 Configuration options:
 
-- session_backend: where the login session is stored. Supported values: `keyring`, `file`. Default is `keyring` on macOS/Linux.
-- signing_key_backend: where the authentication signing key is stored. Supported values: `file`, `secure_enclave`, `pkcs11`. Default is `secure_enclave` on macOS and `file` on Linux. `secure_enclave` is macOS-only. `pkcs11` is Linux-only and opt-in.
+- session_backend: where the login session is stored. Supported values: `keyring`, `file`. Default is `keyring` on macOS, Linux, and Windows.
+- signing_key_backend: where the authentication signing key is stored. Supported values: `file`, `secure_enclave`, `pkcs11`, `keyring`, `tpm`. Default is `secure_enclave` on macOS, `file` on Linux, and `tpm` on Windows. `secure_enclave` is macOS-only. `pkcs11` is Linux-only and opt-in. The signing-key `keyring` and `tpm` backends are Windows-only.
 
 Config file locations:
 
 - macOS: `~/.config/scalable-cli/config.toml`
 - Linux: `$XDG_CONFIG_HOME/scalable-cli/config.toml` when `XDG_CONFIG_HOME` is
   set, otherwise `~/.config/scalable-cli/config.toml`
+- Windows: `%LOCALAPPDATA%\scalable-cli\config.toml`, falling back to
+  `%USERPROFILE%\AppData\Local\scalable-cli\config.toml` when `LOCALAPPDATA`
+  is missing or empty. `HOME` is not used on Windows.
+
+## Windows credential storage
+
+Windows stores sessions in Credential Manager and uses a TPM 2.0 with P-256
+support for signing. No configuration is needed with supported hardware.
+There is no automatic fallback to software or file storage.
+
+### Windows software signing
+
+Without a usable TPM, store the software signing key in Credential Manager:
+
+```toml
+[auth]
+signing_key_backend = "keyring"
+```
+
+### Windows file storage
+
+To store both tokens and the signing key in plaintext files:
+
+```toml
+[auth]
+session_backend = "file"
+signing_key_backend = "file"
+```
+
+`session.json` and `auth-signing-key.json` live beside `config.toml`. Keep the
+configuration directory private to your Windows account.
+
+### Windows TPM signing
+
+TPM keys are non-exportable and remain on the current computer. Logout removes
+session tokens and retains the signing key. TPM resets or loss of the Windows
+profile can require a new key and login. The CLI does not reset keys automatically.
+Other processes running as the same Windows user may access Credential Manager
+secrets or request TPM signatures.
+
+Log out before changing backends, then log in again. Existing keys and sessions
+are not migrated automatically. After logging out of an earlier file-based
+setup, remove its old credential files when switching to protected storage.
 
 ## Linux servers and containers
 
@@ -49,7 +92,7 @@ sc whoami
 ```
 
 Complete login yourself in a browser. File-based storage keeps session secrets
-in local files rather than the system keyring; keep those files private to the
+in local files rather than the system keyring. Keep those files private to the
 Unix account running the CLI. Prefer keyring-backed storage where available.
 
 ## Local read-only mode
@@ -80,7 +123,7 @@ Trade-control behavior:
 - `max_order_notional` is checked against the prepared order notional before submission.
 
 `max_order_notional` checks the estimated order volume, rounded to four decimal
-places; it is not a maximum execution-cost guarantee. For a buy limit above the
+places. It is not a maximum execution-cost guarantee. For a buy limit above the
 stop, execution cost can exceed the estimate.
 
 These controls apply only when trading through `sc`. They do not change account
@@ -107,7 +150,7 @@ PKCS#11 options:
 - key_uri: required PKCS#11 URI for the existing key.
 
 The URI must start with `pkcs11:` and identify exactly one EC P-256 private
-key. Use `id=` or `object=` to identify the key; add `token=`, `serial=`,
+key. Use `id=` or `object=` to identify the key. Add `token=`, `serial=`,
 `manufacturer=`, or `model=` if needed to make token selection unambiguous.
 Percent-encode binary IDs and spaces.
 

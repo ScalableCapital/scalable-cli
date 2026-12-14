@@ -50,6 +50,37 @@ set -o pipefail
 grep -F "  ${asset}" "${checksums}" | sha256sum -c -
 ```
 
+## Verify a Windows ZIP
+
+Run in PowerShell. Extract only after signature and hash verification succeed.
+
+```powershell
+$ErrorActionPreference = "Stop"
+$tag = "vX.Y.Z"
+$repo = "ScalableCapital/scalable-cli"
+$publicKey = "RWRKuuSASIzbSYpuU5gdXeTkXirJBl5+XVXLP6E60hBUUKZ5HPIGjV8b"
+$asset = "sc-${tag}-windows-x86_64-gnu.zip"
+$checksums = "sc-${tag}-SHA256SUMS"
+
+gh release download $tag --repo $repo --pattern $asset --pattern $checksums --pattern "${checksums}.minisig" --clobber
+if ($LASTEXITCODE -ne 0) { throw "Release download failed" }
+
+minisign -V -P $publicKey -m $checksums -x "${checksums}.minisig"
+if ($LASTEXITCODE -ne 0) { throw "Signature verification failed" }
+
+$pattern = "^[0-9a-fA-F]{64}  " + [regex]::Escape($asset) + "$"
+$entries = @(Get-Content -LiteralPath $checksums | Where-Object { $_ -cmatch $pattern })
+if ($entries.Count -ne 1) { throw "Expected exactly one ZIP checksum" }
+$expected = $entries[0].Substring(0, 64)
+if ((Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash -ne $expected) {
+    throw "ZIP checksum mismatch"
+}
+
+Expand-Archive -LiteralPath $asset -DestinationPath .
+```
+
+Open the extracted directory and follow the [Windows guide](windows.md).
+
 ## Verify a macOS PKG installer
 
 ```bash

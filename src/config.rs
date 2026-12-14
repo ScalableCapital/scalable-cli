@@ -52,9 +52,15 @@ impl FromStr for TargetEnv {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionBackendPreference {
-    #[cfg_attr(any(target_os = "macos", target_os = "linux"), default)]
+    #[cfg_attr(
+        any(target_os = "macos", target_os = "linux", target_os = "windows"),
+        default
+    )]
     Keyring,
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), default)]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+        default
+    )]
     File,
 }
 
@@ -76,6 +82,8 @@ pub enum DpopKeyBackend {
     File,
     SecureEnclave,
     Pkcs11,
+    Keyring,
+    Tpm,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +109,12 @@ const fn default_signing_key_backend() -> DpopKeyBackend {
         DpopKeyBackend::SecureEnclave
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        DpopKeyBackend::Tpm
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         DpopKeyBackend::File
     }
@@ -309,6 +322,9 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
 }
 
 pub fn set_private_file_permissions(path: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = path; // Windows files inherit the user's profile-directory ACLs.
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -413,26 +429,53 @@ fn default_config_dir_path() -> Result<PathBuf> {
         }
     }
 
-    let home_dir = default_home_dir_path()?;
+    #[cfg(windows)]
+    {
+        windows_default_config_dir_path(
+            std::env::var_os("LOCALAPPDATA").as_deref(),
+            std::env::var_os("USERPROFILE").as_deref(),
+        )
+    }
     #[cfg(target_os = "linux")]
     {
-        Ok(linux_default_config_dir_path(
-            &home_dir,
+        crate::platform::config_path::linux_default_config_dir_path(
             std::env::var(ENV_XDG_CONFIG_HOME).ok().as_deref(),
-        ))
+            default_home_dir_path,
+        )
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
-        Ok(home_dir.join(".config").join("scalable-cli"))
+        Ok(default_home_dir_path()?
+            .join(".config")
+            .join("scalable-cli"))
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_default_config_dir_path(
+    local_app_data: Option<&std::ffi::OsStr>,
+    user_profile: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
+    let base = local_app_data
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            user_profile
+                .filter(|path| !path.is_empty())
+                .map(|profile| PathBuf::from(profile).join("AppData").join("Local"))
+        })
+        .context("Could not resolve Windows config path: set LOCALAPPDATA or USERPROFILE")?;
+    Ok(base.join("scalable-cli"))
+}
+
+#[cfg(not(windows))]
 fn default_home_dir_path() -> Result<PathBuf> {
     home_dir_from_env()
         .or_else(home_dir_from_os)
         .context("Could not resolve home directory for default config path")
 }
 
+#[cfg(not(windows))]
 fn home_dir_from_env() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
@@ -531,21 +574,9 @@ where
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn home_dir_from_os() -> Option<PathBuf> {
     None
-}
-
-#[cfg(target_os = "linux")]
-fn linux_default_config_dir_path(home_dir: &Path, xdg_config_home: Option<&str>) -> PathBuf {
-    if let Some(raw_xdg_config_home) = xdg_config_home {
-        let trimmed = raw_xdg_config_home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("scalable-cli");
-        }
-    }
-
-    home_dir.join(".config").join("scalable-cli")
 }
 
 #[cfg(test)]
@@ -618,13 +649,13 @@ mod tests {
 
     #[test]
     fn default_session_backend_matches_platform_policy() {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         assert_eq!(
             RuntimeAuthConfig::default().session_backend,
             SessionBackendPreference::Keyring
         );
 
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         assert_eq!(
             RuntimeAuthConfig::default().session_backend,
             SessionBackendPreference::File
@@ -639,13 +670,71 @@ mod tests {
             DpopKeyBackend::SecureEnclave
         );
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            RuntimeAuthConfig::default().signing_key_backend,
+            DpopKeyBackend::Tpm
+        );
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         assert_eq!(
             RuntimeAuthConfig::default().signing_key_backend,
             DpopKeyBackend::File
         );
     }
 
+    #[test]
+    fn windows_config_dir_prefers_local_app_data() {
+        let local = Path::new("/users/Zoë/AppData/Local");
+        let profile = Path::new("/users/other");
+        assert_eq!(
+            windows_default_config_dir_path(Some(local.as_os_str()), Some(profile.as_os_str()))
+                .expect("local app data"),
+            local.join("scalable-cli")
+        );
+    }
+
+    #[test]
+    fn windows_config_dir_falls_back_to_user_profile() {
+        let profile = Path::new("/users/Zoë");
+        for local in [None, Some(std::ffi::OsStr::new(""))] {
+            assert_eq!(
+                windows_default_config_dir_path(local, Some(profile.as_os_str()))
+                    .expect("profile fallback"),
+                profile.join("AppData").join("Local").join("scalable-cli")
+            );
+        }
+    }
+
+    #[test]
+    fn windows_config_dir_reports_missing_profile_environment() {
+        let err = windows_default_config_dir_path(None, None).expect_err("no Windows profile");
+        assert!(err.to_string().contains("LOCALAPPDATA or USERPROFILE"));
+        assert!(
+            windows_default_config_dir_path(
+                Some(std::ffi::OsStr::new("")),
+                Some(std::ffi::OsStr::new(""))
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_config_dir_works_without_home() {
+        let _lock = crate::lock_test_env();
+        let temp = temp_config_dir();
+        let _home = EnvGuard::unset("HOME");
+        let _override = EnvGuard::unset("SC_CONFIG_DIR");
+        let _profile = EnvGuard::unset("USERPROFILE");
+        let _local = EnvGuard::set("LOCALAPPDATA", temp.path().to_str().expect("temp path"));
+        assert_eq!(
+            default_config_dir_path().unwrap(),
+            temp.path().join("scalable-cli")
+        );
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn default_home_dir_path_prefers_home_env() {
         let _lock = crate::lock_test_env();
@@ -724,26 +813,6 @@ mod tests {
         assert_eq!(attempts, vec![PASSWD_BUFFER_MAX_LEN]);
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_default_config_dir_prefers_xdg_config_home_when_set() {
-        let dir = linux_default_config_dir_path(
-            Path::new("/home/test-user"),
-            Some("/var/lib/test-user/.config"),
-        );
-        assert_eq!(
-            dir,
-            PathBuf::from("/var/lib/test-user/.config/scalable-cli")
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_default_config_dir_falls_back_when_xdg_config_home_empty() {
-        let dir = linux_default_config_dir_path(Path::new("/home/test-user"), Some("   "));
-        assert_eq!(dir, PathBuf::from("/home/test-user/.config/scalable-cli"));
-    }
-
     #[test]
     fn app_config_parses_auth_backends() {
         let raw = r#"
@@ -755,6 +824,20 @@ signing_key_backend = "secure_enclave"
         assert_eq!(cfg.auth.session_backend, SessionBackendPreference::File);
         assert_eq!(cfg.auth.signing_key_backend, DpopKeyBackend::SecureEnclave);
         assert_eq!(cfg.auth.pkcs11, None);
+    }
+
+    #[test]
+    fn app_config_parses_windows_signing_backends() {
+        for (value, expected) in [
+            ("tpm", DpopKeyBackend::Tpm),
+            ("keyring", DpopKeyBackend::Keyring),
+            ("file", DpopKeyBackend::File),
+        ] {
+            let raw = format!("[auth]\nsigning_key_backend = \"{value}\"\n");
+            let cfg = toml::from_str::<AppConfig>(&raw).expect("auth config should parse");
+            assert_eq!(cfg.auth.signing_key_backend, expected);
+            assert_eq!(cfg.auth.session_backend, SessionBackendPreference::Keyring);
+        }
     }
 
     #[test]

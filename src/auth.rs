@@ -4,18 +4,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use reqwest::StatusCode;
 use reqwest::blocking::Client;
-use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::config::{EnvConfig, TargetEnv};
-use crate::dpop::{DPOP_SESSION_KEY_RELOGIN_MESSAGE, DpopKeyMaterial, DpopRuntimeOptions};
 use crate::graphql::{
     GraphqlAccessContext, execute_graphql, fetch_login_2fa_state, start_2fa_on_login,
     validate_2fa_on_login,
 };
+use crate::identity::oauth::{
+    DeviceErrorResponse, RefreshExchangeError, dpop_nonce_from_headers, format_oauth_error,
+    send_refresh_form, should_retry_with_dpop_nonce, with_dpop_troubleshooting_hint,
+};
+use crate::platform::EXECUTABLE_NAME;
+use crate::platform::dpop::{DpopKeyMaterial, DpopRuntimeOptions, session_key_relogin_message};
 use crate::session::{
     LoginSource, SecretWriteBackend, Session, SessionManager, SessionMode,
     StorageBackendDiagnostics, StoredSession,
@@ -34,18 +37,7 @@ struct TokenResponse {
     #[serde(default)]
     refresh_token: Option<String>,
     #[serde(default)]
-    id_token: Option<String>,
-    #[serde(default)]
     expires_in: Option<i64>,
-}
-
-/// The point at which a refresh attempt failed. A transport error after
-/// `RequestSent` is ambiguous: the issuer may have rotated the credential
-/// even though the CLI did not receive a usable response.
-#[derive(Debug)]
-enum RefreshExchangeError {
-    BeforeRequest(anyhow::Error),
-    RequestSent(anyhow::Error),
 }
 
 /// Controls refresh cleanup independently of user-facing error text. Issuer
@@ -60,7 +52,8 @@ pub(crate) enum RefreshFailure {
     /// The local record is rejected, or a refresh request was sent without a
     /// usable response. The caller must remove a matching session.
     ReloginRequired(anyhow::Error),
-    /// A rotated credential is already durable. Preserve it for another command.
+    /// The stored credential remains safe to retry: the exchange did not connect,
+    /// or a replacement credential is already durable. Preserve the record.
     Retryable(anyhow::Error),
     /// A local setup failure or incompatible concurrent replacement. Preserve
     /// the active record without claiming the recovery retry contract applies.
@@ -78,22 +71,6 @@ impl RefreshFailure {
     }
 }
 
-impl RefreshExchangeError {
-    fn before_request(error: anyhow::Error) -> Self {
-        Self::BeforeRequest(error)
-    }
-
-    fn request_sent(error: anyhow::Error) -> Self {
-        Self::RequestSent(error)
-    }
-
-    fn into_error(self) -> anyhow::Error {
-        match self {
-            Self::BeforeRequest(error) | Self::RequestSent(error) => error,
-        }
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct DeviceCodeResponse {
     device_code: String,
@@ -106,13 +83,6 @@ struct DeviceCodeResponse {
     interval: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
-struct DeviceErrorResponse {
-    error: String,
-    #[serde(default)]
-    error_description: Option<String>,
-}
-
 #[derive(Debug)]
 enum DevicePollState {
     Authorized(TokenResponse),
@@ -121,7 +91,10 @@ enum DevicePollState {
 }
 
 const FILE_SECRET_STORAGE_WARNING_LABEL: &str = "Warning";
+#[cfg(not(windows))]
 const FILE_SECRET_STORAGE_WARNING_BODY: &str = "session secrets are stored in local files. Prefer keyring-backed session storage on this device.";
+#[cfg(windows)]
+const FILE_SECRET_STORAGE_WARNING_BODY: &str = "session secrets are stored unencrypted in local files. Keep the Scalable CLI data directory private to your Windows account.";
 const ANSI_BOLD_PREFIX: &str = "\x1b[1m";
 const ANSI_RESET: &str = "\x1b[0m";
 
@@ -151,8 +124,8 @@ impl AuthDpopContext {
         options: &DpopRuntimeOptions,
     ) -> Result<Self> {
         let key_material = DpopKeyMaterial::load_existing_for_options(options)
-            .context(DPOP_SESSION_KEY_RELOGIN_MESSAGE)?;
-        Self::from_key_material(key_material).context(DPOP_SESSION_KEY_RELOGIN_MESSAGE)
+            .with_context(session_key_relogin_message)?;
+        Self::from_key_material(key_material).with_context(session_key_relogin_message)
     }
 
     #[cfg(test)]
@@ -170,10 +143,10 @@ pub(crate) fn load_authenticated_session_dpop_context(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .context(DPOP_SESSION_KEY_RELOGIN_MESSAGE)?;
+        .with_context(session_key_relogin_message)?;
     let dpop = AuthDpopContext::from_runtime_options_for_authenticated_session(options)?;
     if dpop.jwk_thumbprint != expected {
-        bail!(DPOP_SESSION_KEY_RELOGIN_MESSAGE);
+        bail!(session_key_relogin_message());
     }
     Ok(dpop)
 }
@@ -192,14 +165,14 @@ pub(crate) fn validate_stored_session_dpop_binding(
 
 const REFRESH_SKEW_SECONDS: i64 = 60;
 const AUTH_SCOPE: &str = "offline_access openid email";
-const TRUSTED_DEVICE_2FA_FAILURE_MESSAGE: &str =
-    "Login failed: 2FA verification on the trusted device failed.";
+const TRUSTED_DEVICE_2FA_FAILURE_MESSAGE: &str = "Login failed: 2FA verification on the trusted device failed. Check that your system date and time are correct, synchronize them if needed, and retry.";
 const SECOND_FACTOR_WAIT_MESSAGE: &str =
     "Waiting for second factor approval on your linked device...";
 const BROWSER_CONFIRMATION_WAIT_MESSAGE: &str = "Waiting for browser confirmation...";
 const SPINNER_FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
 const SPINNER_FRAME_INTERVAL: Duration = Duration::from_millis(125);
-pub(crate) const REFRESH_RELOGIN_REQUIRED_PREFIX: &str = "REFRESH_RELOGIN_REQUIRED:";
+// Remove this compatibility re-export once error consumers import identity::oauth directly.
+pub(crate) use crate::identity::oauth::REFRESH_RELOGIN_REQUIRED_PREFIX;
 pub(crate) const REFRESH_RETRYABLE_PREFIX: &str = "REFRESH_RETRYABLE:";
 const REVOKE_AUTH_ACCESS_TOKEN_MUTATION: &str = r#"
 mutation revokeAuthAccessToken($input: AuthAccessTokenInput!) {
@@ -525,7 +498,6 @@ pub fn login_with_device_code(
                 let session = Session {
                     access_token: token.access_token,
                     refresh_token: token.refresh_token,
-                    id_token: token.id_token,
                     expires_at,
                     person_id: verified.person_id,
                     source: LoginSource::DeviceCode,
@@ -667,7 +639,7 @@ fn begin_refresh_session_if_needed_at(
             .is_some_and(|exp| exp <= now_epoch_seconds)
         {
             return Err(RefreshFailure::Other(anyhow::anyhow!(
-                "Session access token is expired and no refresh token is available. Run 'sc login'."
+                "Session access token is expired and no refresh token is available. Run '{EXECUTABLE_NAME} login'."
             )));
         }
         return Ok(None);
@@ -701,27 +673,26 @@ fn begin_refresh_session_at(
         }
     };
 
-    let client =
-        build_blocking_client_https_only_with_timeout(RUNTIME_HTTP_TIMEOUT).map_err(|error| {
-            RefreshFailure::Other(
-                error.context("Token refresh could not be prepared before a request was sent"),
-            )
-        })?;
-    let token =
-        match refresh_access_token(&client, env_cfg, refresh_token, session_id.as_deref(), dpop) {
-            Ok(token) => token,
-            Err(RefreshExchangeError::BeforeRequest(error)) => {
-                return Err(RefreshFailure::Other(error.context(
-                    "Token refresh could not be started before a request was sent",
-                )));
-            }
-            Err(RefreshExchangeError::RequestSent(error)) => {
-                return Err(refresh_relogin_required_with_error(
-                    "Token refresh did not yield a usable response after the request was sent",
-                    error,
-                ));
-            }
-        };
+    let token = match refresh_access_token(env_cfg, refresh_token, session_id.as_deref(), dpop) {
+        Ok(token) => token,
+        Err(RefreshExchangeError::BeforeRequest(error)) => {
+            return Err(RefreshFailure::Other(error.context(
+                "Token refresh could not be started before a request was sent",
+            )));
+        }
+        Err(RefreshExchangeError::ConnectionFailed(error)) => {
+            return Err(refresh_retryable_with_error(
+                "Token refresh could not connect to the issuer. The stored session was preserved. Retry the command",
+                error,
+            ));
+        }
+        Err(RefreshExchangeError::RequestSent(error)) => {
+            return Err(refresh_relogin_required_with_error(
+                "Token refresh did not yield a usable response after the request was sent",
+                error,
+            ));
+        }
+    };
 
     PendingSessionRefresh::new(token, now_epoch_seconds)
 }
@@ -730,7 +701,6 @@ fn begin_refresh_session_at(
 pub(crate) struct PendingSessionRefresh {
     access_token: String,
     refresh_token: String,
-    id_token: Option<String>,
     expires_at: Option<i64>,
 }
 
@@ -751,7 +721,6 @@ impl PendingSessionRefresh {
         Ok(Self {
             access_token: token.access_token,
             refresh_token,
-            id_token: token.id_token,
             expires_at: token.expires_in.map(|seconds| now_epoch_seconds + seconds),
         })
     }
@@ -795,7 +764,6 @@ impl PendingSessionRefresh {
         Ok(Session {
             access_token: self.access_token,
             refresh_token: Some(self.refresh_token),
-            id_token: self.id_token.or_else(|| current.id_token.clone()),
             expires_at: self.expires_at.or(verified.expires_at),
             person_id: verified.person_id,
             source: current.source.clone(),
@@ -892,7 +860,6 @@ fn poll_device_token_once(
 }
 
 fn refresh_access_token(
-    client: &Client,
     env_cfg: &EnvConfig,
     refresh_token: &str,
     session_id: Option<&str>,
@@ -908,19 +875,14 @@ fn refresh_access_token(
         form.insert("session_id", value);
     }
 
-    send_oauth_form_with_attempt_stage(
-        client,
-        &format!("{issuer}/oauth/token"),
-        &form,
-        "Token refresh",
-        dpop,
+    send_refresh_form(&format!("{issuer}/oauth/token"), &form, &dpop.key_material).and_then(
+        |response| {
+            response
+                .json()
+                .context("Failed parsing refresh token response")
+                .map_err(RefreshExchangeError::request_sent)
+        },
     )
-    .and_then(|response| {
-        response
-            .json()
-            .context("Failed parsing refresh token response")
-            .map_err(RefreshExchangeError::request_sent)
-    })
 }
 
 fn revoke_refresh_token_on_logout(
@@ -983,140 +945,7 @@ fn send_oauth_form(
     action: &str,
     dpop: &AuthDpopContext,
 ) -> Result<reqwest::blocking::Response> {
-    send_oauth_form_with_attempt_stage(client, url, form, action, dpop)
-        .map_err(RefreshExchangeError::into_error)
-}
-
-fn send_oauth_form_with_attempt_stage(
-    client: &Client,
-    url: &str,
-    form: &HashMap<&str, &str>,
-    action: &str,
-    dpop: &AuthDpopContext,
-) -> std::result::Result<reqwest::blocking::Response, RefreshExchangeError> {
-    let validated_url = validate_https_url(url, "auth endpoint URL")
-        .with_context(|| format!("Invalid URL for {action}: {url}"))
-        .map_err(RefreshExchangeError::before_request)?
-        .to_string();
-    let mut nonce = None::<String>;
-    for attempt in 0..2 {
-        let mut request = client.post(&validated_url).form(form);
-        let proof = dpop
-            .key_material
-            .proof_for_request("POST", &validated_url, nonce.as_deref(), None)
-            .with_context(|| format!("Failed generating DPoP proof for {action}"))
-            .map_err(RefreshExchangeError::before_request)?;
-        request = request.header("DPoP", proof);
-
-        let response = request
-            .send()
-            .with_context(|| format!("Failed performing {action}"))
-            .map_err(RefreshExchangeError::request_sent)?;
-
-        if response.status().is_success() {
-            return Ok(response);
-        }
-
-        let status = response.status();
-        let retry_nonce = dpop_nonce_from_headers(response.headers());
-        let body = response.text().unwrap_or_default();
-        if attempt == 0 && should_retry_with_dpop_nonce(status, retry_nonce.as_deref(), &body) {
-            nonce = retry_nonce;
-            continue;
-        }
-
-        let message = format_oauth_error(action, status, &body);
-        return Err(RefreshExchangeError::request_sent(anyhow::anyhow!(
-            with_dpop_troubleshooting_hint(message, status, &body)
-        )));
-    }
-
-    unreachable!("OAuth form retry loop should always return");
-}
-
-fn dpop_nonce_from_headers(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("DPoP-Nonce")
-        .or_else(|| headers.get("dpop-nonce"))
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
-}
-
-fn should_retry_with_dpop_nonce(
-    status: StatusCode,
-    nonce: Option<&str>,
-    response_body: &str,
-) -> bool {
-    let Some(nonce_value) = nonce else {
-        return false;
-    };
-    if nonce_value.is_empty() {
-        return false;
-    }
-
-    let lower_body = response_body.to_lowercase();
-    status == StatusCode::UNAUTHORIZED
-        || lower_body.contains("use_dpop_nonce")
-        || lower_body.contains("invalid_dpop_proof")
-}
-
-fn format_oauth_error(action: &str, status: StatusCode, body: &str) -> String {
-    let parsed = serde_json::from_str::<DeviceErrorResponse>(body).ok();
-    let code = parsed
-        .as_ref()
-        .map(|p| p.error.as_str())
-        .unwrap_or("unknown_error");
-    let desc = parsed
-        .as_ref()
-        .and_then(|p| p.error_description.as_deref())
-        .unwrap_or(body)
-        .trim();
-
-    if action == "Token refresh" && code == "invalid_grant" {
-        return format!(
-            "{REFRESH_RELOGIN_REQUIRED_PREFIX} Token refresh requires a new login (OAuth {} - {code}). Run 'sc login'.",
-            status.as_u16()
-        );
-    }
-
-    let mut message = format!("{action} failed (OAuth {} - {code})", status.as_u16());
-
-    let lower_desc = desc.to_lowercase();
-    match code {
-        "unauthorized_client" | "unsupported_grant_type" => {
-            message.push_str(
-                ". The required grant type is likely not enabled for this application (Device Code or Refresh Token).",
-            );
-        }
-        "invalid_request" if lower_desc.contains("audience") => {
-            message.push_str(
-                ". Check OAuth API audience configuration and ensure it matches the CLI environment config.",
-            );
-        }
-        "invalid_request" if lower_desc.contains("scope") => {
-            message.push_str(". Check requested scopes in OAuth and application API permissions.");
-        }
-        _ => {}
-    }
-
-    message
-}
-
-fn with_dpop_troubleshooting_hint(message: String, status: StatusCode, body: &str) -> String {
-    let lower_body = body.to_lowercase();
-    if status == StatusCode::UNAUTHORIZED
-        && (lower_body.contains("use_dpop_nonce")
-            || lower_body.contains("invalid_dpop_proof")
-            || lower_body.contains("\"dpop"))
-    {
-        return format!(
-            "{message}. DPoP validation failed; verify your system clock is in sync and retry."
-        );
-    }
-
-    message
+    crate::identity::oauth::send_oauth_form(client, url, form, action, &dpop.key_material)
 }
 
 fn handle_post_login_mfa_with_sanitized_errors(
@@ -1191,13 +1020,16 @@ pub(crate) fn current_epoch_seconds() -> i64 {
 
 pub(crate) fn refresh_relogin_required(detail: &str) -> RefreshFailure {
     RefreshFailure::ReloginRequired(anyhow::anyhow!(
-        "{REFRESH_RELOGIN_REQUIRED_PREFIX} {detail}. Run 'sc login'."
+        "{REFRESH_RELOGIN_REQUIRED_PREFIX} {detail}. Run '{EXECUTABLE_NAME} login'."
     ))
 }
 
-fn refresh_relogin_required_with_error(detail: &str, error: anyhow::Error) -> RefreshFailure {
+pub(crate) fn refresh_relogin_required_with_error(
+    detail: &str,
+    error: anyhow::Error,
+) -> RefreshFailure {
     RefreshFailure::ReloginRequired(error.context(format!(
-        "{REFRESH_RELOGIN_REQUIRED_PREFIX} {detail}. Run 'sc login'."
+        "{REFRESH_RELOGIN_REQUIRED_PREFIX} {detail}. Run '{EXECUTABLE_NAME} login'."
     )))
 }
 
@@ -1209,7 +1041,7 @@ pub(crate) fn refresh_retryable_with_error(detail: &str, error: anyhow::Error) -
 mod tests {
     use super::*;
     use crate::config::AuthConfig;
-    use crate::dpop::DpopKeyMaterial;
+    use crate::platform::dpop::DpopKeyMaterial;
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use mockito::Matcher::PartialJson;
     use mockito::{Matcher, Mock, Server};
@@ -1359,7 +1191,6 @@ Avd7QBCxvqXU+7acaZ2xxaV4
         Session {
             access_token: make_verified_token(env_cfg, json!({ "exp": 9_999_999_999_i64 })),
             refresh_token: refresh_token.map(ToString::to_string),
-            id_token: Some("id-token".to_string()),
             expires_at,
             person_id: "p-1".to_string(),
             source: LoginSource::DeviceCode,
@@ -1494,7 +1325,7 @@ Avd7QBCxvqXU+7acaZ2xxaV4
         let err = refresh_session_if_needed(&env_cfg, &session, &runtime_dpop_options())
             .expect_err("missing dpop key should fail before refresh");
 
-        assert_eq!(err.to_string(), DPOP_SESSION_KEY_RELOGIN_MESSAGE);
+        assert_eq!(err.to_string(), session_key_relogin_message());
     }
 
     #[test]
@@ -1531,7 +1362,7 @@ Avd7QBCxvqXU+7acaZ2xxaV4
         let err = validate_stored_session_dpop_binding(&stored, &runtime_dpop_options())
             .expect_err("missing thumbprint should require relogin");
 
-        assert_eq!(err.to_string(), DPOP_SESSION_KEY_RELOGIN_MESSAGE);
+        assert_eq!(err.to_string(), session_key_relogin_message());
     }
 
     #[test]
@@ -1551,7 +1382,7 @@ Avd7QBCxvqXU+7acaZ2xxaV4
         let err = validate_stored_session_dpop_binding(&stored, &runtime_dpop_options())
             .expect_err("mismatched thumbprint should require relogin");
 
-        assert_eq!(err.to_string(), DPOP_SESSION_KEY_RELOGIN_MESSAGE);
+        assert_eq!(err.to_string(), session_key_relogin_message());
     }
 
     #[test]
@@ -1570,7 +1401,7 @@ Avd7QBCxvqXU+7acaZ2xxaV4
         let err = validate_stored_session_dpop_binding(&stored, &runtime_dpop_options())
             .expect_err("missing key should require relogin");
 
-        assert_eq!(err.to_string(), DPOP_SESSION_KEY_RELOGIN_MESSAGE);
+        assert_eq!(err.to_string(), session_key_relogin_message());
     }
 
     #[test]
@@ -1728,7 +1559,6 @@ Avd7QBCxvqXU+7acaZ2xxaV4
                 }),
             ),
             refresh_token: Some("refresh-1".to_string()),
-            id_token: Some("id-token".to_string()),
             expires_at: Some(1_001),
             person_id: "p-1".to_string(),
             source: LoginSource::DeviceCode,
@@ -1939,10 +1769,13 @@ Avd7QBCxvqXU+7acaZ2xxaV4
 
         assert_eq!(
             prompt,
-            "\u{1b}[1mWarning\u{1b}[0m: session secrets are stored in local files. Prefer keyring-backed session storage on this device.\n\n\
+            format!(
+                "\u{1b}[1mWarning\u{1b}[0m: {}\n\n\
 Open this URL:\n\
 https://verify/activate?user_code=VXWZ-JZDW\n\n\
-Verify the code \u{1b}[1mVXWZ-JZDW\u{1b}[0m in your browser.\n\n"
+Verify the code \u{1b}[1mVXWZ-JZDW\u{1b}[0m in your browser.\n\n",
+                FILE_SECRET_STORAGE_WARNING_BODY
+            )
         );
     }
 
@@ -1963,7 +1796,7 @@ Verify the code \u{1b}[1mVXWZ-JZDW\u{1b}[0m in your browser.\n\n"
 
         assert_eq!(
             warning,
-            "Warning: session secrets are stored in local files. Prefer keyring-backed session storage on this device."
+            format!("Warning: {FILE_SECRET_STORAGE_WARNING_BODY}")
         );
         assert!(!warning.contains(ANSI_BOLD_PREFIX));
     }
@@ -1987,154 +1820,6 @@ Verify the code \u{1b}[1mVXWZ-JZDW\u{1b}[0m in your browser.\n\n"
         let msg = err.to_string();
         assert!(msg.contains("grant type"));
         assert!(msg.contains("Device Code"));
-    }
-
-    #[test]
-    fn send_oauth_form_adds_dpop_header_when_enabled() {
-        let mut server = Server::new();
-        let _m = server
-            .mock("POST", "/oauth/token")
-            .match_header("dpop", Matcher::Regex(".+".to_string()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"ok":true}"#)
-            .create();
-
-        let client = Client::new();
-        let mut form = HashMap::new();
-        form.insert("grant_type", "refresh_token");
-        form.insert("client_id", "client-id");
-        form.insert("refresh_token", "refresh-1");
-
-        let dpop = AuthDpopContext::with_key_material_for_tests(
-            DpopKeyMaterial::from_private_scalar_bytes([9_u8; 32]).expect("fixed dpop key"),
-        );
-
-        let response = send_oauth_form(
-            &client,
-            &format!("{}/oauth/token", server.url()),
-            &form,
-            "Token refresh",
-            &dpop,
-        )
-        .expect("request should succeed");
-
-        assert!(response.status().is_success());
-    }
-
-    #[test]
-    fn send_oauth_form_retries_once_when_dpop_nonce_is_challenged() {
-        let mut server = Server::new();
-        let first = server
-            .mock("POST", "/oauth/token")
-            .match_header("dpop", Matcher::Regex(".+".to_string()))
-            .with_status(401)
-            .with_header("DPoP-Nonce", "nonce-1")
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"error":"use_dpop_nonce","error_description":"Provide DPoP nonce"}"#)
-            .expect(1)
-            .create();
-        let second = server
-            .mock("POST", "/oauth/token")
-            .match_header("dpop", Matcher::Regex(".+".to_string()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"ok":true}"#)
-            .expect(1)
-            .create();
-
-        let client = Client::new();
-        let mut form = HashMap::new();
-        form.insert("grant_type", "refresh_token");
-        form.insert("client_id", "client-id");
-        form.insert("refresh_token", "refresh-1");
-        let dpop = AuthDpopContext::with_key_material_for_tests(
-            DpopKeyMaterial::from_private_scalar_bytes([4_u8; 32]).expect("fixed dpop key"),
-        );
-
-        let response = send_oauth_form(
-            &client,
-            &format!("{}/oauth/token", server.url()),
-            &form,
-            "Token refresh",
-            &dpop,
-        )
-        .expect("request should succeed on retry");
-
-        assert!(response.status().is_success());
-        first.assert();
-        second.assert();
-    }
-
-    #[test]
-    fn send_oauth_form_adds_dpop_clock_hint_when_proof_is_rejected() {
-        let mut server = Server::new();
-        let first = server
-            .mock("POST", "/oauth/token")
-            .match_header("dpop", Matcher::Regex(".+".to_string()))
-            .with_status(401)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{"error":"invalid_dpop_proof","error_description":"DPoP proof was rejected"}"#,
-            )
-            .expect(1)
-            .create();
-
-        let client = Client::new();
-        let mut form = HashMap::new();
-        form.insert("grant_type", "refresh_token");
-        form.insert("client_id", "client-id");
-        form.insert("refresh_token", "refresh-1");
-        let dpop = AuthDpopContext::with_key_material_for_tests(
-            DpopKeyMaterial::from_private_scalar_bytes([8_u8; 32]).expect("fixed dpop key"),
-        );
-
-        let err = send_oauth_form(
-            &client,
-            &format!("{}/oauth/token", server.url()),
-            &form,
-            "Token refresh",
-            &dpop,
-        )
-        .expect_err("request should fail with dpop troubleshooting hint");
-
-        let msg = err.to_string();
-        assert!(msg.contains("Token refresh failed"));
-        assert!(msg.contains("system clock is in sync"));
-        first.assert();
-    }
-
-    #[test]
-    fn send_oauth_form_error_omits_raw_error_description() {
-        let mut server = Server::new();
-        let marker = "LEAK_SECRET_AUTH_3";
-        let _m = server
-            .mock("POST", "/oauth/token")
-            .with_status(403)
-            .with_header("content-type", "application/json")
-            .with_body(format!(
-                r#"{{"error":"unauthorized_client","error_description":"grant blocked: {marker}"}}"#
-            ))
-            .create();
-
-        let client = Client::new();
-        let mut form = HashMap::new();
-        form.insert("grant_type", "refresh_token");
-        form.insert("client_id", "client-id");
-        form.insert("refresh_token", "refresh-1");
-
-        let err = send_oauth_form(
-            &client,
-            &format!("{}/oauth/token", server.url()),
-            &form,
-            "Token refresh",
-            &test_dpop(),
-        )
-        .expect_err("request should fail");
-
-        let msg = err.to_string();
-        assert!(msg.contains("Token refresh failed (OAuth 403 - unauthorized_client)"));
-        assert!(!msg.contains(marker));
     }
 
     #[test]
@@ -2302,7 +1987,12 @@ Verify the code \u{1b}[1mVXWZ-JZDW\u{1b}[0m in your browser.\n\n"
                     "input": {
                         "userId": "p-1",
                         "deviceName": "CLI",
-                        "deviceType": "CLI"
+                        "deviceType": match std::env::consts::OS {
+                            "macos" => "macOS",
+                            "linux" => "Linux",
+                            "windows" => "Windows",
+                            os => os,
+                        }
                     }
                 }
             })))
@@ -2384,6 +2074,18 @@ Verify the code \u{1b}[1mVXWZ-JZDW\u{1b}[0m in your browser.\n\n"
             .mock("POST", "/graphql")
             .match_body(PartialJson(serde_json::json!({
                 "operation_name": "Start2faOnLogin",
+                "variables": {
+                    "input": {
+                        "userId": "p-1",
+                        "deviceName": "CLI",
+                        "deviceType": match std::env::consts::OS {
+                            "macos" => "macOS",
+                            "linux" => "Linux",
+                            "windows" => "Windows",
+                            os => os,
+                        }
+                    }
+                }
             })))
             .with_status(200)
             .with_header("content-type", "application/json")

@@ -3,13 +3,15 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 use crate::active_session::load_active_session;
+use crate::active_session::resolve_active_env;
 use crate::broker_portfolio_groups_projections::project_broker_portfolio_groups_response;
 use crate::broker_portfolio_groups_queries::{
     BROKER_ASSIGN_PORTFOLIO_GROUP_ITEMS_MUTATION, BROKER_CREATE_PORTFOLIO_GROUP_MUTATION,
     BROKER_DELETE_PORTFOLIO_GROUP_MUTATION, BROKER_PORTFOLIO_GROUPS_QUERY,
-    BROKER_UNASSIGN_PORTFOLIO_GROUP_ITEMS_MUTATION, BROKER_UPDATE_PORTFOLIO_GROUP_MUTATION,
-    broker_assign_portfolio_group_items_variables, broker_create_portfolio_group_variables,
-    broker_delete_portfolio_group_variables, broker_portfolio_groups_variables,
+    BROKER_REORDER_PORTFOLIO_GROUPS_MUTATION, BROKER_UNASSIGN_PORTFOLIO_GROUP_ITEMS_MUTATION,
+    BROKER_UPDATE_PORTFOLIO_GROUP_MUTATION, broker_assign_portfolio_group_items_variables,
+    broker_create_portfolio_group_variables, broker_delete_portfolio_group_variables,
+    broker_portfolio_groups_variables, broker_reorder_portfolio_groups_variables,
     broker_unassign_portfolio_group_items_variables, broker_update_portfolio_group_variables,
 };
 use crate::broker_queries::normalize_broker_isin;
@@ -18,11 +20,11 @@ use crate::broker_shared::{
     resolve_broker_ids, validated_broker_input,
 };
 use crate::config::{AppConfig, EnvConfig, TargetEnv};
-use crate::dpop::DpopRuntimeOptions;
 use crate::graphql::{GraphqlAccessContext, enforce_graphql_access_policy, execute_graphql};
-use crate::resolve_active_env;
+use crate::identity::session_refresh::execute_with_refresh_retry;
+use crate::platform::EXECUTABLE_NAME;
+use crate::platform::dpop::DpopRuntimeOptions;
 use crate::session::{Session, SessionManager};
-use crate::session_refresh::execute_with_refresh_retry;
 
 struct PortfolioGroupsContext {
     env: TargetEnv,
@@ -180,6 +182,45 @@ pub(crate) fn execute_broker_portfolio_groups_update(
     ))
 }
 
+pub(crate) fn execute_broker_portfolio_groups_reorder(
+    args: crate::cli::BrokerPortfolioGroupsReorderArgs,
+    config: &AppConfig,
+    session_manager: &mut SessionManager,
+) -> Result<Value> {
+    let group_ids = normalize_portfolio_group_order(&args.group_ids)?;
+    let mut context =
+        load_portfolio_groups_context(args.portfolio_id.as_deref(), config, session_manager)?;
+    enforce_graphql_access_policy(
+        BROKER_REORDER_PORTFOLIO_GROUPS_MUTATION,
+        Some("BrokerReorderPortfolioGroups"),
+        context.access_context,
+    )?;
+    let mut state = fetch_portfolio_groups_state(&mut context, session_manager)?;
+    let current_order = current_portfolio_group_order(&state)?;
+    validate_portfolio_group_order(&current_order, &group_ids)?;
+    if group_ids != current_order {
+        let variables =
+            broker_reorder_portfolio_groups_variables(&context.ids.portfolio_id, &group_ids);
+        execute_portfolio_groups_operation(
+            &mut context,
+            session_manager,
+            BROKER_REORDER_PORTFOLIO_GROUPS_MUTATION,
+            &variables,
+            "BrokerReorderPortfolioGroups",
+        )?;
+        state = fetch_portfolio_groups_state(&mut context, session_manager)?;
+    }
+    let state = project_broker_portfolio_groups_response(&state, None)?;
+    Ok(broker_result_envelope(
+        &context.ids,
+        json!({
+            "action": "reorder",
+            "group_ids": group_ids,
+            "portfolio_groups_state": state,
+        }),
+    ))
+}
+
 pub(crate) fn execute_broker_portfolio_groups_delete(
     args: crate::cli::BrokerPortfolioGroupsDeleteArgs,
     config: &AppConfig,
@@ -298,6 +339,7 @@ fn load_portfolio_groups_context(
         env,
         &env_cfg,
         &mut session,
+        loaded.access_context,
         &dpop_options,
         portfolio_id,
     )?;
@@ -338,6 +380,7 @@ fn execute_portfolio_groups_operation(
         context.env,
         &context.env_cfg,
         &mut context.session,
+        context.access_context,
         &context.dpop_options,
         |token| {
             execute_graphql(
@@ -514,6 +557,70 @@ fn portfolio_group_item_isins_from_items(items: &[Value]) -> Result<HashSet<&str
         .collect()
 }
 
+fn normalize_portfolio_group_order(raw_group_ids: &[String]) -> Result<Vec<String>> {
+    if raw_group_ids.is_empty() {
+        bail!("Broker input invalid: field 'group_ids' must contain every portfolio group id");
+    }
+    let mut seen = HashSet::with_capacity(raw_group_ids.len());
+    raw_group_ids
+        .iter()
+        .map(|raw| {
+            let group_id = normalize_required_input(raw, "group_ids")?;
+            if !seen.insert(group_id.clone()) {
+                bail!("Broker input invalid: field 'group_ids' contains duplicate id '{group_id}'");
+            }
+            Ok(group_id)
+        })
+        .collect()
+}
+
+fn current_portfolio_group_order(response: &Value) -> Result<Vec<String>> {
+    let groups = response
+        .pointer("/account/brokerPortfolio/inventory/portfolioGroups/items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            anyhow!("Broker response invalid: missing inventory.portfolioGroups.items")
+        })?;
+    let mut seen = HashSet::with_capacity(groups.len());
+    groups
+        .iter()
+        .map(|group| {
+            let group_id = group
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| anyhow!("Broker response invalid: missing portfolio group id"))?;
+            if !seen.insert(group_id) {
+                bail!("Broker response invalid: duplicate portfolio group id '{group_id}'");
+            }
+            Ok(group_id.to_string())
+        })
+        .collect()
+}
+
+fn validate_portfolio_group_order(current: &[String], requested: &[String]) -> Result<()> {
+    let current_ids = current.iter().collect::<HashSet<_>>();
+    let requested_ids = requested.iter().collect::<HashSet<_>>();
+    let missing = current
+        .iter()
+        .filter(|id| !requested_ids.contains(id))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let unknown = requested
+        .iter()
+        .filter(|id| !current_ids.contains(id))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if !missing.is_empty() || !unknown.is_empty() {
+        bail!(
+            "Broker input invalid: field 'group_ids' must contain every current portfolio group exactly once; missing ids: [{}]; unknown ids: [{}]. Read `{EXECUTABLE_NAME} broker portfolio-groups` for the current ids",
+            missing.join(", "),
+            unknown.join(", "),
+        );
+    }
+    Ok(())
+}
+
 fn normalize_group_id_filter(raw: Option<&str>) -> Result<Option<String>> {
     raw.map(|value| normalize_required_input(value, "group_id"))
         .transpose()
@@ -549,15 +656,15 @@ mod tests {
         ASSIGN_PORTFOLIO_GROUP_ITEMS, CurrentPortfolioGroupDetails, PortfolioGroupMembershipAction,
         UNASSIGN_PORTFOLIO_GROUP_ITEMS, current_portfolio_group_details,
         execute_broker_portfolio_groups_assign, execute_broker_portfolio_groups_create,
-        execute_broker_portfolio_groups_delete, execute_broker_portfolio_groups_unassign,
-        execute_broker_portfolio_groups_update, merged_portfolio_group_details,
-        normalize_group_id_filter, normalize_portfolio_group_isins,
+        execute_broker_portfolio_groups_delete, execute_broker_portfolio_groups_reorder,
+        execute_broker_portfolio_groups_unassign, execute_broker_portfolio_groups_update,
+        merged_portfolio_group_details, normalize_group_id_filter, normalize_portfolio_group_isins,
         validate_portfolio_group_membership,
     };
     use crate::cli::{
         BrokerPortfolioGroupsAssignArgs, BrokerPortfolioGroupsCreateArgs,
-        BrokerPortfolioGroupsDeleteArgs, BrokerPortfolioGroupsUnassignArgs,
-        BrokerPortfolioGroupsUpdateArgs,
+        BrokerPortfolioGroupsDeleteArgs, BrokerPortfolioGroupsReorderArgs,
+        BrokerPortfolioGroupsUnassignArgs, BrokerPortfolioGroupsUpdateArgs,
     };
     use crate::config::{
         AppConfig, AuthConfig, DpopKeyBackend, EnvConfig, RuntimeAuthConfig,
@@ -603,11 +710,11 @@ mod tests {
     }
 
     fn session_manager_with_active_session(config: &AppConfig) -> SessionManager {
-        crate::dpop::DpopKeyMaterial::load_or_create_for_options(
+        crate::platform::dpop::DpopKeyMaterial::load_or_create_for_options(
             &crate::channel::current_dpop_runtime_options(config),
         )
         .expect("create DPoP key");
-        let thumbprint = crate::dpop::DpopKeyMaterial::load_existing_for_options(
+        let thumbprint = crate::platform::dpop::DpopKeyMaterial::load_existing_for_options(
             &crate::channel::current_dpop_runtime_options(config),
         )
         .expect("load DPoP key")
@@ -620,7 +727,6 @@ mod tests {
                 session: Session {
                     access_token: "test-token".to_string(),
                     refresh_token: None,
-                    id_token: None,
                     expires_at: Some(9_999_999_999),
                     person_id: "person-1".to_string(),
                     source: LoginSource::DeviceCode,
@@ -860,6 +966,316 @@ mod tests {
                 .expect("clear-description merge"),
             ("AI portfolio".to_string(), None)
         );
+    }
+
+    fn reorder_args(group_ids: &[&str]) -> BrokerPortfolioGroupsReorderArgs {
+        BrokerPortfolioGroupsReorderArgs {
+            group_ids: group_ids.iter().map(|id| id.to_string()).collect(),
+            portfolio_id: Some("portfolio-1".to_string()),
+            json: true,
+        }
+    }
+
+    fn reorder_response() -> serde_json::Value {
+        let mut state = grouped_response();
+        state["account"]["brokerPortfolio"]["inventory"]["portfolioGroups"]["items"]
+            .as_array_mut()
+            .expect("groups")
+            .push(json!({
+                "id": "Group-C",
+                "details": {"name": "Empty group", "description": null},
+                "items": [],
+            }));
+        state
+    }
+
+    #[test]
+    fn reorder_invalid_input_does_not_send_mutations() {
+        let _lock = crate::lock_test_env();
+        let cases: [(&[&str], usize, &str); 8] = [
+            (&[], 0, "group_ids"),
+            (&[" "], 0, "non-empty"),
+            (&["group-1", ""], 0, "non-empty"),
+            (&["group-1", " group-1 "], 0, "duplicate id 'group-1'"),
+            (&["group-1", "group-2"], 1, "missing ids: [Group-C]"),
+            (
+                &["group-1", "group-2", "unknown"],
+                1,
+                "unknown ids: [unknown]",
+            ),
+            (
+                &["group-1", "group-2", "group-c"],
+                1,
+                "unknown ids: [group-c]",
+            ),
+            (
+                &["Group-C", "group-1", "group-2", "extra"],
+                1,
+                "unknown ids: [extra]",
+            ),
+        ];
+        for (ids, expected_reads, detail) in cases {
+            let mut server = Server::new();
+            let tmp = tempfile::tempdir().expect("config dir");
+            let _config_dir = EnvGuard::set_config_dir(tmp.path());
+            let _channel_guard = install_test_channel(&server);
+            let config = sample_config();
+            let mut session_manager = session_manager_with_active_session(&config);
+            let preflight = server
+                .mock("POST", "/")
+                .match_body(Matcher::Regex("BrokerPortfolioGroups".to_string()))
+                .expect(expected_reads)
+                .with_body(json!({"data": reorder_response()}).to_string())
+                .create();
+            let mutation = server
+                .mock("POST", "/")
+                .match_body(Matcher::Regex("BrokerReorderPortfolioGroups".to_string()))
+                .expect(0)
+                .create();
+
+            let err = execute_broker_portfolio_groups_reorder(
+                reorder_args(ids),
+                &config,
+                &mut session_manager,
+            )
+            .expect_err("invalid order must fail");
+
+            assert_eq!(classify_error(&err).code, "broker_input_invalid");
+            assert!(err.to_string().contains(detail), "{err}");
+            preflight.assert();
+            mutation.assert();
+        }
+    }
+
+    #[test]
+    fn reorder_unchanged_order_returns_preflight_without_mutation() {
+        let _lock = crate::lock_test_env();
+        let mut server = Server::new();
+        let tmp = tempfile::tempdir().expect("config dir");
+        let _config_dir = EnvGuard::set_config_dir(tmp.path());
+        let _channel_guard = install_test_channel(&server);
+        let config = sample_config();
+        let mut session_manager = session_manager_with_active_session(&config);
+        let preflight = server
+            .mock("POST", "/")
+            .match_body(Matcher::Regex("BrokerPortfolioGroups".to_string()))
+            .expect(1)
+            .with_body(json!({"data": reorder_response()}).to_string())
+            .create();
+        let mutation = server
+            .mock("POST", "/")
+            .match_body(Matcher::Regex("BrokerReorderPortfolioGroups".to_string()))
+            .expect(0)
+            .create();
+
+        let payload = execute_broker_portfolio_groups_reorder(
+            reorder_args(&[" group-1 ", "group-2", "Group-C"]),
+            &config,
+            &mut session_manager,
+        )
+        .expect("unchanged order succeeds");
+
+        assert_eq!(payload.pointer("/result/action"), Some(&json!("reorder")));
+        assert_eq!(
+            payload.pointer("/result/group_ids"),
+            Some(&json!(["group-1", "group-2", "Group-C"]))
+        );
+        assert_eq!(
+            payload.pointer("/result/portfolio_groups_state/portfolio_groups/2/name"),
+            Some(&json!("Empty group"))
+        );
+        preflight.assert();
+        mutation.assert();
+    }
+
+    #[test]
+    fn reorder_malformed_fresh_state_does_not_send_mutations() {
+        let _lock = crate::lock_test_env();
+        for groups in [
+            json!(null),
+            json!([{}]),
+            json!([{"id": 42}]),
+            json!([{"id": " "}]),
+            json!([{"id": "group-1"}, {"id": "group-1"}]),
+        ] {
+            let mut server = Server::new();
+            let tmp = tempfile::tempdir().expect("config dir");
+            let _config_dir = EnvGuard::set_config_dir(tmp.path());
+            let _channel_guard = install_test_channel(&server);
+            let config = sample_config();
+            let mut session_manager = session_manager_with_active_session(&config);
+            let mut state = reorder_response();
+            state["account"]["brokerPortfolio"]["inventory"]["portfolioGroups"]["items"] = groups;
+            let preflight = server
+                .mock("POST", "/")
+                .match_body(Matcher::Regex("BrokerPortfolioGroups".to_string()))
+                .expect(1)
+                .with_body(json!({"data": state}).to_string())
+                .create();
+            let mutation = server
+                .mock("POST", "/")
+                .match_body(Matcher::Regex("BrokerReorderPortfolioGroups".to_string()))
+                .expect(0)
+                .create();
+
+            let err = execute_broker_portfolio_groups_reorder(
+                reorder_args(&["group-2", "group-1", "Group-C"]),
+                &config,
+                &mut session_manager,
+            )
+            .expect_err("malformed current ids must fail");
+
+            assert_eq!(classify_error(&err).code, "broker_response_invalid");
+            preflight.assert();
+            mutation.assert();
+        }
+    }
+
+    #[test]
+    fn reorder_sends_exact_order_once_and_returns_canonical_readback() {
+        let _lock = crate::lock_test_env();
+        let mut server = Server::new();
+        let tmp = tempfile::tempdir().expect("config dir");
+        let _config_dir = EnvGuard::set_config_dir(tmp.path());
+        let _channel_guard = install_test_channel(&server);
+        let config = sample_config();
+        let mut session_manager = session_manager_with_active_session(&config);
+        let mut readback_state = reorder_response();
+        let groups =
+            readback_state["account"]["brokerPortfolio"]["inventory"]["portfolioGroups"]["items"]
+                .as_array_mut()
+                .expect("groups");
+        groups.rotate_right(1);
+        groups[0]["details"]["name"] = json!("Canonical readback");
+        let mutation_applied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read_mutation_applied = std::sync::Arc::clone(&mutation_applied);
+        let states = [
+            json!({"data": reorder_response()}).to_string(),
+            json!({"data": readback_state}).to_string(),
+        ];
+        let state_requests = server
+            .mock("POST", "/")
+            .match_body(Matcher::Regex("BrokerPortfolioGroups".to_string()))
+            .expect(2)
+            .with_body_from_request(move |_| {
+                states[usize::from(read_mutation_applied.load(std::sync::atomic::Ordering::SeqCst))]
+                    .as_bytes()
+                    .to_vec()
+            })
+            .create();
+        let mutation = server.mock("POST", "/")
+            .match_body(Matcher::Json(json!({
+                "query": crate::broker_portfolio_groups_queries::BROKER_REORDER_PORTFOLIO_GROUPS_MUTATION,
+                "operation_name": "BrokerReorderPortfolioGroups",
+                "variables": {"portfolioId": "portfolio-1", "input": {"itemsOrder": ["Group-C", "group-1", "group-2"]}},
+            }))).expect(1)
+            .with_body_from_request(move |_| {
+                mutation_applied.store(true, std::sync::atomic::Ordering::SeqCst);
+                json!({"data": {"modifyPortfolioGroupsOrder": {"id": "portfolio-1"}}})
+                    .to_string()
+                    .into_bytes()
+            }).create();
+
+        let payload = execute_broker_portfolio_groups_reorder(
+            reorder_args(&[" Group-C ", "group-1", " group-2 "]),
+            &config,
+            &mut session_manager,
+        )
+        .expect("changed order succeeds");
+
+        assert_eq!(payload.pointer("/result/action"), Some(&json!("reorder")));
+        assert_eq!(
+            payload.pointer("/result/group_ids"),
+            Some(&json!(["Group-C", "group-1", "group-2"]))
+        );
+        let projected = payload
+            .pointer("/result/portfolio_groups_state/portfolio_groups")
+            .and_then(serde_json::Value::as_array)
+            .expect("projected groups");
+        assert_eq!(
+            projected
+                .iter()
+                .map(|group| group["group_id"].as_str().expect("id"))
+                .collect::<Vec<_>>(),
+            ["Group-C", "group-1", "group-2"]
+        );
+        assert_eq!(projected[0]["name"], json!("Canonical readback"));
+        state_requests.assert();
+        mutation.assert();
+    }
+
+    #[test]
+    fn reorder_backend_rejection_is_an_error_without_retry_or_readback() {
+        let _lock = crate::lock_test_env();
+        let mut server = Server::new();
+        let tmp = tempfile::tempdir().expect("config dir");
+        let _config_dir = EnvGuard::set_config_dir(tmp.path());
+        let _channel_guard = install_test_channel(&server);
+        let config = sample_config();
+        let mut session_manager = session_manager_with_active_session(&config);
+        let preflight = server
+            .mock("POST", "/")
+            .match_body(Matcher::Regex("BrokerPortfolioGroups".to_string()))
+            .expect(1)
+            .with_body(json!({"data": reorder_response()}).to_string())
+            .create();
+        let mutation = server
+            .mock("POST", "/")
+            .match_body(Matcher::Regex("BrokerReorderPortfolioGroups".to_string()))
+            .expect(1)
+            .with_body(
+                json!({"errors": [{
+                    "message": "The portfolio group order has changed",
+                    "extensions": {"validationErrors": {"errorCode": "PortfolioGroupValidation"}},
+                }]})
+                .to_string(),
+            )
+            .create();
+
+        let err = execute_broker_portfolio_groups_reorder(
+            reorder_args(&["Group-C", "group-1", "group-2"]),
+            &config,
+            &mut session_manager,
+        )
+        .expect_err("backend rejection must fail");
+
+        assert_eq!(classify_error(&err).code, "broker_input_invalid");
+        assert!(
+            err.to_string()
+                .contains("The portfolio group order has changed")
+        );
+        preflight.assert();
+        mutation.assert();
+    }
+
+    #[test]
+    fn reorder_local_read_only_blocks_before_preflight_even_for_unchanged_order() {
+        let _lock = crate::lock_test_env();
+        let mut server = Server::new();
+        let tmp = tempfile::tempdir().expect("config dir");
+        let _config_dir = EnvGuard::set_config_dir(tmp.path());
+        let _channel_guard = install_test_channel(&server);
+        let config = sample_config();
+        let mut session_manager = session_manager_with_active_session(&config);
+        let mut stored = session_manager
+            .load_active()
+            .expect("load")
+            .expect("session");
+        stored.mode = Some(crate::session::SessionMode::LocalReadOnly);
+        session_manager
+            .save_active(&stored)
+            .expect("save read-only session");
+        let requests = server.mock("POST", "/").expect(0).create();
+
+        let err = execute_broker_portfolio_groups_reorder(
+            reorder_args(&["group-1", "group-2", "Group-C"]),
+            &config,
+            &mut session_manager,
+        )
+        .expect_err("read-only session must block writes");
+
+        assert_eq!(classify_error(&err).code, "local_read_only");
+        requests.assert();
     }
 
     #[test]
