@@ -390,3 +390,39 @@ fn candlesticks_preserve_backend_candle_order() {
     assert_eq!(mapped["candlesticks"][0]["close"], "126.115");
     assert_eq!(mapped["candlesticks"][1]["close"], "127");
 }
+
+#[test]
+fn candle_intervals_compare_instants_and_keep_fixed_milliseconds() {
+    for (start, end, expected_start, expected_end) in [
+        (
+            "2024-01-01T01:00:00.000999999+01:00",
+            "2024-01-01T00:00:00.001Z",
+            "2024-01-01T00:00:00.000Z",
+            "2024-01-01T00:00:00.001Z",
+        ),
+        (
+            "2016-12-31T23:59:60.125999999Z",
+            "2017-01-01T00:00:00Z",
+            "2016-12-31T23:59:60.125Z",
+            "2017-01-01T00:00:00.000Z",
+        ),
+    ] {
+        let mut raw = response();
+        let point = &mut raw["candlesticksTimeSeries"]["candlesticks"][0]["dataPoints"][0];
+        point["startTimestamp"]["time"] = json!(start);
+        point["endTimestamp"]["time"] = json!(end);
+        let mapped = map(&raw).unwrap();
+        assert_eq!(mapped["candlesticks"][0]["start_time_utc"], expected_start);
+        assert_eq!(mapped["candlesticks"][0]["end_time_utc"], expected_end);
+    }
+    let mut raw = response();
+    let point = &mut raw["candlesticksTimeSeries"]["candlesticks"][0]["dataPoints"][0];
+    point["startTimestamp"]["time"] = json!("2024-01-01T00:00:00.0002Z");
+    point["endTimestamp"]["time"] = json!("2024-01-01T00:00:00.0001Z");
+    assert!(
+        map(&raw)
+            .unwrap_err()
+            .to_string()
+            .contains("interval start is after its end")
+    );
+}

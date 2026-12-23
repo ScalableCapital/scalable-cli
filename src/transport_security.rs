@@ -41,10 +41,21 @@ pub fn build_blocking_client_https_only_with_timeout(timeout: Duration) -> Resul
     configure_client_builder(
         Client::builder()
             .user_agent(CLI_USER_AGENT)
-            .timeout(timeout),
+            .timeout(timeout)
+            .redirect(Policy::none()),
     )
     .build()
     .context("Failed to build HTTPS-only HTTP client")
+}
+
+pub(crate) fn reject_redirect(status: reqwest::StatusCode, action: &str) -> Result<()> {
+    if status.is_redirection() {
+        bail!(
+            "{action} HTTP error {}: redirect rejected for security. Configure the direct HTTPS endpoint.",
+            status.as_u16()
+        );
+    }
+    Ok(())
 }
 
 pub fn build_update_check_client() -> Result<Client> {
@@ -96,16 +107,32 @@ fn is_loopback_http_for_tests(url: &Url) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{AuthConfig, EnvConfig};
-    use mockito::Server;
+    use mockito::{Mock, Server};
     use std::env;
     use std::ffi::OsString;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::process::Command;
     use std::thread;
+
+    pub(crate) fn redirect_response(response: Mock, target: &Server, status: usize) -> Mock {
+        let response = response
+            .with_status(status)
+            .with_header("DPoP-Nonce", "synthetic-nonce")
+            .with_body(r#"{"error":"authorization_pending","error_description":"use_dpop_nonce synthetic-response-secret"}"#)
+            .expect(1);
+        if status == 304 {
+            response
+        } else {
+            response.with_header(
+                "location",
+                &format!("{}/synthetic-location-secret", target.url()),
+            )
+        }
+    }
 
     struct EnvVarGuard {
         key: &'static str,

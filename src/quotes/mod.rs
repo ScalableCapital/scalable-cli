@@ -1,8 +1,9 @@
-//! Authenticated, portfolio-independent consolidated quote snapshots.
+//! Authenticated, portfolio-independent quote snapshots.
 
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Error, Result};
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
@@ -11,14 +12,15 @@ use crate::config::AppConfig;
 use crate::diagnostic::Diagnostic;
 use crate::graphql::execute_graphql_typed;
 use crate::identity::session_refresh::execute_with_refresh_retry;
+use crate::quote_source::QuoteSource;
 use crate::session::SessionManager;
 
 const MAX_QUOTE_ISINS: usize = 100;
 const MAX_PRICE_TOKEN_BYTES: usize = 4096;
 
 #[derive(Debug, clap::Args)]
-#[command(about = "Read consolidated quote snapshots for one or more ISINs", long_about = format!(
-    "Read consolidated quote snapshots for up to {MAX_QUOTE_ISINS} distinct ISINs. Login required; no portfolio selection needed. Repeat --isin or separate values with commas. Duplicates are removed in first-seen order. Results distinguish available, not-found and unavailable quotes; available quotes can be stale."
+#[command(about = "Read quote snapshots for one or more ISINs", long_about = format!(
+    "Read quote snapshots for up to {MAX_QUOTE_ISINS} distinct ISINs. Login required; no portfolio selection needed. Repeat --isin or separate values with commas. Duplicates are removed in first-seen order. Results distinguish available, not-found and unavailable quotes. Use timestamp_utc to assess quote age."
 ))]
 pub(crate) struct Args {
     #[arg(
@@ -28,23 +30,32 @@ pub(crate) struct Args {
         help = "ISIN (repeatable or comma-separated)"
     )]
     isin: Vec<String>,
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = QuoteSource::default(),
+        ignore_case = true,
+        help = "Quote source for the entire batch (aliases: gettex, eix, vestima)"
+    )]
+    quote_source: QuoteSource,
     #[arg(long, help = "Print a JSON envelope")]
     pub(crate) json: bool,
 }
 
 impl Args {
     pub(crate) fn validate(&self) -> Result<()> {
-        Request::new(&self.isin).map(|_| ())
+        Request::new(&self.isin, self.quote_source).map(|_| ())
     }
 }
 
 #[derive(Debug)]
 struct Request {
     isins: Vec<String>,
+    source: QuoteSource,
 }
 
 impl Request {
-    fn new(values: &[String]) -> Result<Self> {
+    fn new(values: &[String], source: QuoteSource) -> Result<Self> {
         let mut seen = HashSet::new();
         let mut isins = Vec::new();
         for raw in values {
@@ -64,7 +75,7 @@ impl Request {
                 isins.len()
             )));
         }
-        Ok(Self { isins })
+        Ok(Self { isins, source })
     }
 }
 
@@ -90,17 +101,23 @@ fn invalid_response() -> Error {
 
 pub(crate) fn capability_metadata() -> Value {
     json!({"requires_login": true, "requires_portfolio": false,
-        "max_isins": MAX_QUOTE_ISINS, "result_collection": true, "source": "CONSOLIDATED",
+        "max_isins": MAX_QUOTE_ISINS, "result_collection": true,
+        "quote_source": {
+            "flag": "--quote-source", "scope": "batch", "case_insensitive": true,
+            "default": QuoteSource::default().as_graphql(),
+            "values": QuoteSource::value_variants().iter().map(|s| s.as_graphql()).collect::<Vec<_>>(),
+            "aliases": {"gettex": "MUNC", "eix": "SEIX", "vestima": "XVES"}
+        },
         "item_statuses": ["ok", "not_found", "quote_unavailable"]})
 }
 
-const QUERY: &str = r#"query Quotes($isins: [ID!]!) {
+const QUERY: &str = r#"query Quotes($isins: [ID!]!, $quoteSource: MarketDataSource!) {
   financialInstruments(isins: $isins) {
     items {
       isin
       name
       type
-      quoteTick(source: CONSOLIDATED) {
+      quoteTick(source: $quoteSource) {
         isin
         venue
         midPrice
@@ -120,13 +137,13 @@ pub(crate) fn execute(
     sessions: &mut SessionManager,
 ) -> Result<Payload> {
     // Direct callers also validate before session I/O.
-    let request = Request::new(&args.isin)?;
+    let request = Request::new(&args.isin, args.quote_source)?;
     let dpop_options = crate::channel::current_dpop_runtime_options(config);
     let env = resolve_active_env(sessions)?;
     let env_cfg = crate::channel::current_env_config();
     let loaded = load_active_session(sessions, env, &env_cfg, &dpop_options)?;
     let mut session = loaded.session;
-    let variables = json!({"isins": request.isins});
+    let variables = json!({"isins": request.isins, "quoteSource": request.source.as_graphql()});
     let data: Box<RawValue> = execute_with_refresh_retry(
         sessions,
         env,
@@ -194,6 +211,7 @@ struct Timestamp {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct Payload {
+    requested_quote_source: &'static str,
     items: Vec<Item>,
 }
 
@@ -288,7 +306,10 @@ fn project(request: &Request, response: Response) -> Result<Payload> {
             })
         })
         .collect();
-    Ok(Payload { items })
+    Ok(Payload {
+        requested_quote_source: request.source.as_graphql(),
+        items,
+    })
 }
 
 fn price(raw: &RawValue) -> Result<String> {
@@ -371,10 +392,6 @@ pub(crate) fn render(payload: &Payload) -> Vec<String> {
                 format!("bid_price: {}", quote.bid_price),
                 format!("ask_price: {}", quote.ask_price),
                 format!("timestamp_utc: {}", quote.timestamp_utc),
-                format!(
-                    "freshness: {}",
-                    if quote.is_outdated { "stale" } else { "fresh" }
-                ),
             ]);
         }
     }

@@ -11,6 +11,12 @@ use crate::config::AppConfig;
 use crate::overnight::execution::{execute_overnight_summary, execute_overnight_transactions};
 use crate::session::SessionManager;
 
+pub(crate) const TRANSACTIONS_PAGINATION_HELP: &str = "Pagination:
+  count is the number of items returned in items.
+  total is a deprecated upstream page-count field, not an all-pages count.
+  Follow cursor with --cursor until it is null. Keep the same filters;
+  do not infer completion from total or page length.";
+
 pub(crate) enum HumanOvernightOutput {
     Json(Value, bool),
     Text(Vec<String>),

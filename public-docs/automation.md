@@ -40,6 +40,9 @@ The same retryable outcome applies when a rotated refresh token is already
 durable and issuer verification or saving the final verified session fails
 temporarily (including keyring errors).
 
+Before retrying a trade, including after session errors, follow the
+[recovery checks](commands.md#recovering-from-a-failed-submission).
+
 A disconnect or timeout after the token request may have reached the issuer,
 an HTTP error response (including `429` or `5xx`), or an unusable token response
 still requires login. The issuer may already have rotated the refresh token;

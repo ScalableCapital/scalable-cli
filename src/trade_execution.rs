@@ -1,50 +1,44 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json, value::RawValue};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::active_session::load_active_session;
 use crate::active_session::resolve_active_env;
-use crate::broker::trade::attempt::{
-    load_recent_submitted_attempt, mark_failed as mark_trade_attempt_failed,
-    mark_submit_in_flight as mark_trade_attempt_in_flight,
-    mark_submitted as mark_trade_attempt_submitted, start_or_reuse_attempt,
+use crate::broker::portfolios::resolve_broker_ids;
+use crate::broker::trade::commands::{
+    build_phase1_command_template, build_phase2_command_template,
 };
 use crate::broker::trade::confirmation::{
-    ConfirmationFields, ConfirmationPhase1Input, TradeConfirmation, load_confirmation,
-    mark_confirmation_consumed, upsert_confirmation,
+    CONFIRMATION_TTL_SECONDS, ConfirmationFields, ConfirmationPhase1Input, Submission,
+    SubmissionState, TradeConfirmation, confirmation_id_from_nonce_and_checksum,
+    ensure_preview_allowed, load_confirmation, mark_confirmation_consumed, upsert_confirmation,
 };
 use crate::broker::trade::controls::TradeControlsPolicy;
+use crate::broker::trade::numeric::{self, Decimal, TradeDecimal};
+use crate::broker::trade::selection::normalize_portfolio_override;
 use crate::broker::trade::state::TradeStateLock;
-use crate::broker::trade::{self as sell_trade, SellQuantity};
-use crate::broker_shared::resolve_broker_ids;
+use crate::broker::trade::{self as sell_trade, SellQuantity, ValidationFailure};
 use crate::config::{AppConfig, TargetEnv};
-use crate::graphql::{
-    LOCAL_READ_ONLY_ERROR_PREFIX, execute_graphql, execute_graphql_typed,
-    execute_graphql_with_headers,
-};
+use crate::decimal::{normalize_decimal_str, normalize_numeric_decimal};
+use crate::graphql::{execute_graphql, execute_graphql_typed};
 use crate::identity::session_refresh::execute_with_refresh_retry;
 use crate::payload_fingerprint::checksum_for_payload;
 use crate::session::SessionManager;
 use crate::trade::{
     NumberOfShares, PlaceOrderFields, SecurityTick, SingleExAnteFields,
-    TRADE_APPROPRIATENESS_WARNING_QUERY, TRADE_CANCEL_ORDER_MUTATION, TRADE_PLACE_ORDER_MUTATION,
-    TRADE_SECURITY_TICK_QUERY, TRADE_SINGLE_EX_ANTE_COSTS_QUERY, TRADE_TRADABILITY_QUERY,
-    TradeComplianceDecision, TradeSide, TradeTradabilityGate, TrailingStop,
-    evaluate_trade_compliance, extract_single_trade_ex_ante_costs, market_buy_shares_from_amount,
-    parse_appropriateness_warning, parse_cancel_order_result, parse_place_order_result,
+    TRADE_APPROPRIATENESS_WARNING_QUERY, TRADE_CANCEL_ORDER_MUTATION, TRADE_SECURITY_TICK_QUERY,
+    TRADE_SINGLE_EX_ANTE_COSTS_QUERY, TRADE_TRADABILITY_QUERY, TradeComplianceDecision, TradeSide,
+    TradeTradabilityGate, TrailingStop, evaluate_trade_compliance,
+    extract_single_trade_ex_ante_costs, parse_appropriateness_warning, parse_cancel_order_result,
     parse_security_issuer_document_links, parse_security_tick, parse_tradability_gate,
-    required_non_empty, round_estimated_order_volume_for_ex_ante,
-    trade_appropriateness_warning_variables, trade_cancel_order_variables,
+    required_non_empty, trade_appropriateness_warning_variables, trade_cancel_order_variables,
     trade_estimated_order_price, trade_place_order_variables, trade_security_tick_variables,
     trade_side_quote_price, trade_single_ex_ante_variables, trade_tradability_variables,
 };
 use crate::trade_presentation::{
     PHASE1_COMPLIANCE_RULE_ID, PHASE1_PRESENTATION_FORMAT,
-    build_phase1_command_template as build_phase1_command_template_from_module,
     build_phase1_presentation as build_phase1_presentation_from_module,
-    build_phase2_command_template as build_phase2_command_template_from_module,
     build_result_payload as build_result_payload_from_module, build_suitability_payload,
     display_venue_label as display_venue_label_from_module,
     phase1_required_json_paths as phase1_required_json_paths_from_module,
@@ -54,7 +48,6 @@ use crate::trade_presentation::{
 };
 use crate::trade_venue::normalize_venue_override;
 
-const CONFIRMATION_TTL_SECONDS: i64 = 15 * 60;
 const ORDER_TYPE_MARKET: &str = "market";
 const ORDER_TYPE_LIMIT: &str = "limit";
 const ORDER_TYPE_STOP: &str = "stop";
@@ -115,6 +108,7 @@ pub(crate) struct PreparedTrade {
     pub(crate) is_whole_position_sold: bool,
     pub(crate) estimated_order_volume_raw: f64,
     pub(crate) estimated_order_volume: f64,
+    pub(crate) estimated_order_volume_exact: Option<TradeDecimal>,
     pub(crate) ex_ante_costs: Value,
     pub(crate) confirmation_fields: ConfirmationFields,
     pub(crate) snapshot_payload: Value,
@@ -200,6 +194,7 @@ impl TradeSizingInput {
 
 #[derive(Debug, Clone)]
 struct Phase2Input {
+    portfolio_id: Option<String>,
     trailing_stop: Option<TrailingStop>,
     confirmation_id: String,
     acknowledge_appropriateness_warning: bool,
@@ -244,6 +239,7 @@ struct TradeCalculation {
     is_whole_position_sold: bool,
     estimated_order_volume_raw: f64,
     estimated_order_volume: f64,
+    estimated_order_volume_exact: Option<TradeDecimal>,
 }
 
 pub(crate) fn execute_broker_trade_buy(
@@ -289,7 +285,7 @@ pub(crate) fn execute_broker_trade_cancel(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
+        config,
         args.portfolio_id.as_deref(),
     )?;
     let variables = trade_cancel_order_variables(&ids.portfolio_id, &order_id)?;
@@ -349,8 +345,13 @@ fn execute_trade_buy_phase2(
     config: &AppConfig,
     session_manager: &mut SessionManager,
 ) -> Result<Value> {
-    let phase2 = parse_phase2_input_buy(&args)?;
-    execute_trade_phase2(TradeSide::Buy, phase2, config, session_manager)
+    execute_trade_phase2(
+        TradeSide::Buy,
+        args.confirm.as_deref().unwrap_or_default(),
+        parse_phase2_input_buy(&args),
+        config,
+        session_manager,
+    )
 }
 
 fn execute_trade_sell_phase1(
@@ -375,8 +376,13 @@ fn execute_trade_sell_phase2(
     config: &AppConfig,
     session_manager: &mut SessionManager,
 ) -> Result<Value> {
-    let phase2 = parse_phase2_input_sell(&args)?;
-    execute_trade_phase2(TradeSide::Sell, phase2, config, session_manager)
+    execute_trade_phase2(
+        TradeSide::Sell,
+        args.confirm.as_deref().unwrap_or_default(),
+        parse_phase2_input_sell(&args),
+        config,
+        session_manager,
+    )
 }
 
 fn execute_trade_phase1(
@@ -387,10 +393,19 @@ fn execute_trade_phase1(
     config: &AppConfig,
     session_manager: &mut SessionManager,
 ) -> Result<Value> {
+    {
+        let state = TradeStateLock::acquire()?;
+        ensure_preview_allowed(&state)?;
+    }
     let trade_controls = TradeControlsPolicy::from_app_config(config);
     trade_controls.check_isin(&intent.isin)?;
-    let prepared = prepare_trade(&intent, config, session_manager)?;
-    trade_controls.check_estimated_order_volume(prepared.estimated_order_volume)?;
+    let prepared = prepare_trade(
+        &intent,
+        phase1_input.portfolio_id.as_deref(),
+        config,
+        session_manager,
+    )?;
+    check_prepared_order_volume(&trade_controls, &prepared)?;
     ensure_price_warning_quote_legs(
         &prepared.intent,
         &SecurityTick {
@@ -410,7 +425,9 @@ fn execute_trade_phase1(
     let nonce = format!("{:032x}", rand::random::<u128>());
     let confirmation_id =
         confirmation_id_from_nonce_and_checksum(&nonce, &prepared.intent_checksum);
-    let expires_at_epoch = now + CONFIRMATION_TTL_SECONDS;
+    let expires_at_epoch = now
+        .checked_add(CONFIRMATION_TTL_SECONDS)
+        .ok_or_else(|| anyhow!("Failed to calculate trade confirmation expiry"))?;
 
     let confirmation = TradeConfirmation {
         confirmation_id: confirmation_id.clone(),
@@ -419,6 +436,7 @@ fn execute_trade_phase1(
         created_at_epoch: now,
         expires_at_epoch,
         consumed_at_epoch: None,
+        submission: Submission::new(),
         env: prepared.env.as_str().to_string(),
         account_id: prepared.account_id.clone(),
         portfolio_id: prepared.portfolio_id.clone(),
@@ -509,72 +527,110 @@ fn execute_trade_phase1(
 
 fn execute_trade_phase2(
     side: TradeSide,
-    phase2: Phase2Input,
+    confirmation_id: &str,
+    phase2: Result<Phase2Input>,
     config: &AppConfig,
     session_manager: &mut SessionManager,
 ) -> Result<Value> {
-    let trade_state = TradeStateLock::acquire()?;
-    let now = current_epoch_seconds();
+    let trade_state = TradeStateLock::for_submission()?;
 
-    let stored = load_confirmation(&phase2.confirmation_id)?.ok_or_else(|| {
-        anyhow!(
-            "CONFIRMATION_NOT_FOUND: no phase 1 snapshot found for id '{}'",
-            phase2.confirmation_id
+    let stored = load_confirmation(confirmation_id)?;
+    let confirmation_id = required_flag_value(Some(confirmation_id), "--confirm")?;
+    let Some(stored) = stored else {
+        // Preserve input errors when there is no saved submission to recover.
+        phase2?;
+        bail!(
+            "CONFIRMATION_NOT_FOUND: no phase 1 snapshot found for id '{}'; the original submission identity cannot be established. Check orders and transactions for the original portfolio before another preview; do not submit again if an order exists or the outcome is unclear",
+            confirmation_id
+        );
+    };
+    let phase2 = match phase2 {
+        Err(error) if !stored.submission.unresolved() => return Err(error),
+        result => result,
+    };
+
+    if let SubmissionState::Submitted { order_id, .. } = &stored.submission.state {
+        bail!(
+            "CONFIRMATION_ALREADY_USED: confirmation id '{}' was already submitted as order '{}'; check orders and transactions for the original portfolio. No new order was placed",
+            confirmation_id,
+            order_id
+        );
+    }
+    let submission = &stored.submission;
+    submission
+        .ensure_dispatchable()
+        .map_err(|_| crate::broker::trade::confirmation::reconciliation_required_for(&stored))?;
+    stored.ensure_not_expired(current_epoch_seconds())?;
+
+    let phase2 = phase2.map_err(|error| {
+        // These parsers produce only local input reasons, without replay advice.
+        let reason = error.to_string();
+        crate::broker::trade::submission::before_dispatch_error(
+            &stored,
+            error.context(ValidationFailure::new(
+                "Phase-2 input validation failed",
+                reason,
+            )),
         )
     })?;
 
-    if stored.consumed_at_epoch.is_some() {
-        bail!(
-            "CONFIRMATION_ALREADY_USED: confirmation id '{}' was already consumed",
-            phase2.confirmation_id
-        );
-    }
-    if now > stored.expires_at_epoch {
-        bail!(
-            "CONFIRMATION_EXPIRED: confirmation id '{}' expired at epoch {}",
-            phase2.confirmation_id,
-            stored.expires_at_epoch
-        );
-    }
+    // Correctable input mismatches do not change the saved confirmation.
+    assert_phase2_matches_phase1_input(side, &phase2, &stored.phase1_input)
+        .map_err(|error| crate::broker::trade::submission::input_mismatch_error(&stored, error))?;
+    let (prepared, variables) = (|| -> Result<_> {
+        let active_env = resolve_active_env(session_manager)?;
+        if stored.env != active_env.as_str() {
+            bail!(
+                "CONFIRMATION_ENV_MISMATCH: confirmation env '{}' does not match active env '{}'",
+                stored.env,
+                active_env.as_str()
+            );
+        }
+        crate::broker::portfolios::validate_id(config, &stored.portfolio_id)?;
+        let intent = build_phase2_intent(side, &phase2, &stored.phase1_input)?;
+        let trade_controls = TradeControlsPolicy::from_app_config(config);
+        trade_controls.check_isin(&intent.isin)?;
+        let prepared = prepare_trade(
+            &intent,
+            phase2.portfolio_id.as_deref(),
+            config,
+            session_manager,
+        )?;
+        ensure_phase2_submission_requirements(&prepared, &phase2, &stored)?;
+        check_prepared_order_volume(&trade_controls, &prepared)?;
+        let variables = build_placement_variables(&prepared)?;
+        Ok((prepared, variables))
+    })()
+    .map_err(|error| crate::broker::trade::submission::before_dispatch_error(&stored, error))?;
 
-    if confirmation_id_from_nonce_and_checksum(&stored.nonce, &stored.intent_checksum)
-        != stored.confirmation_id
-    {
-        bail!("CONFIRMATION_FIELDS_MISMATCH: stored confirmation checksum does not match its id");
-    }
-    let active_env = resolve_active_env(session_manager)?;
-    if stored.env != active_env.as_str() {
-        bail!(
-            "CONFIRMATION_ENV_MISMATCH: confirmation env '{}' does not match active env '{}'",
-            stored.env,
-            active_env.as_str()
-        );
-    }
-
-    assert_phase2_matches_phase1_input(side, &phase2, &stored.phase1_input)?;
-
-    let intent = build_phase2_intent(side, &phase2, &stored.phase1_input)?;
-    let trade_controls = TradeControlsPolicy::from_app_config(config);
-    trade_controls.check_isin(&intent.isin)?;
-    let prepared = prepare_trade(&intent, config, session_manager)?;
-
-    ensure_phase2_submission_requirements(&prepared, &phase2, &stored)?;
-    trade_controls.check_estimated_order_volume(prepared.estimated_order_volume)?;
-
-    let order_submission = submit_order(
+    let mut order_submission = crate::broker::trade::submission::execute(
         &trade_state,
-        &prepared,
-        &stored.confirmation_id,
-        stored.expires_at_epoch,
+        &stored,
+        &variables,
         config,
         session_manager,
     )?;
-    mark_confirmation_consumed(
-        &trade_state,
-        &phase2.confirmation_id,
-        current_epoch_seconds(),
-    )
-    .context("Failed to mark confirmation token as consumed")?;
+    // A known remote success remains success even if local bookkeeping fails.
+    let result_saved = order_submission["result_persisted"]
+        .as_bool()
+        .unwrap_or(false);
+    let consumed = if result_saved {
+        match mark_confirmation_consumed(
+            &trade_state,
+            &phase2.confirmation_id,
+            current_epoch_seconds(),
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                order_submission["persistence_warning"] = json!(format!(
+                    "Order submitted successfully, but confirmation consumption could not be saved. Do not submit again; the saved result prevents another placement for this confirmation. Local persistence error while saving confirmation consumption: {error:#}"
+                ));
+                false
+            }
+        }
+    } else {
+        false
+    };
 
     Ok(json!({
         "account_id": prepared.account_id,
@@ -587,7 +643,7 @@ fn execute_trade_phase2(
         "confirmation": {
             "id": phase2.confirmation_id,
             "intent_checksum": prepared.intent_checksum,
-            "consumed": true,
+            "consumed": consumed,
         },
         "next_step": "completed"
     }))
@@ -623,41 +679,61 @@ fn ensure_phase2_snapshot_matches(
     prepared: &PreparedTrade,
     stored: &TradeConfirmation,
 ) -> Result<()> {
+    if stored
+        .snapshot_payload
+        .pointer("/calculation/exact_fractional_notional")
+        .and_then(Value::as_bool)
+        == Some(true)
+        && prepared.estimated_order_volume_exact.is_none()
+    {
+        bail!(ValidationFailure::new(
+            "CONFIRMATION_FIELDS_MISMATCH: fractional notional precision changed; rerun phase 1",
+            "Fresh fractional notional precision differs from the confirmed snapshot",
+        ));
+    }
     if prepared.confirmation_fields != stored.fields {
         if let Some((field, phase1_value, fresh_value)) =
             first_confirmation_field_difference(&stored.fields, &prepared.confirmation_fields)
         {
-            bail!(
-                "CONFIRMATION_FIELDS_MISMATCH: confirmation field '{field}' changed from phase 1 value '{phase1_value}' to fresh value '{fresh_value}'; rerun phase 1"
-            );
+            bail!(ValidationFailure::new(
+                format!(
+                    "CONFIRMATION_FIELDS_MISMATCH: confirmation field '{field}' changed from phase 1 value '{phase1_value}' to fresh value '{fresh_value}'; rerun phase 1"
+                ),
+                format!("Fresh confirmation field '{field}' changed"),
+            ));
         }
-        bail!(
-            "CONFIRMATION_FIELDS_MISMATCH: fresh pre-trade values differ from phase 1 snapshot; rerun phase 1"
-        );
+        bail!(ValidationFailure::new(
+            "CONFIRMATION_FIELDS_MISMATCH: fresh pre-trade values differ from phase 1 snapshot; rerun phase 1",
+            "Fresh pre-trade values differ from the confirmed snapshot",
+        ));
     }
     if canonical_ex_ante_amounts(&prepared.ex_ante_costs)
         != canonical_ex_ante_amounts(&stored.ex_ante_costs)
     {
-        bail!(
-            "CONFIRMATION_FIELDS_MISMATCH: fresh ex-ante costs differ from phase 1 snapshot; rerun phase 1"
-        );
+        bail!(ValidationFailure::new(
+            "CONFIRMATION_FIELDS_MISMATCH: fresh ex-ante costs differ from phase 1 snapshot; rerun phase 1",
+            "Fresh ex-ante costs differ from the confirmed snapshot",
+        ));
     }
     if prepared.intent_checksum != stored.intent_checksum {
-        bail!(
-            "CONFIRMATION_FIELDS_MISMATCH: fresh intent checksum differs from phase 1 snapshot; rerun phase 1"
-        );
+        bail!(ValidationFailure::new(
+            "CONFIRMATION_FIELDS_MISMATCH: fresh intent checksum differs from phase 1 snapshot; rerun phase 1",
+            "Fresh intent checksum differs from the confirmed snapshot",
+        ));
     }
     if prepared.warning_version_for_order != stored.warning_version {
-        bail!(
-            "CONFIRMATION_FIELDS_MISMATCH: fresh warning version differs from phase 1 snapshot; rerun phase 1"
-        );
+        bail!(ValidationFailure::new(
+            "CONFIRMATION_FIELDS_MISMATCH: fresh warning version differs from phase 1 snapshot; rerun phase 1",
+            "The warning version differs from the confirmed snapshot",
+        ));
     }
     if phase1_requires_appropriateness_warning_acknowledgement(prepared)
         != stored.requires_appropriateness_warning_acknowledgement
     {
-        bail!(
-            "CONFIRMATION_FIELDS_MISMATCH: fresh appropriateness warning acknowledgement requirement differs from phase 1 snapshot; rerun phase 1"
-        );
+        bail!(ValidationFailure::new(
+            "CONFIRMATION_FIELDS_MISMATCH: fresh appropriateness warning acknowledgement requirement differs from phase 1 snapshot; rerun phase 1",
+            "The appropriateness warning acknowledgement requirement changed",
+        ));
     }
 
     Ok(())
@@ -830,7 +906,7 @@ fn parse_phase1_buy(
         args.stop_price.as_deref(),
     )?;
     let order_type = order_type_label(args.order_type).to_string();
-    let phase1_input = build_confirmation_phase1_input(
+    let mut phase1_input = build_confirmation_phase1_input(
         ORDER_SIDE_BUY,
         &isin,
         &sizing,
@@ -850,6 +926,7 @@ fn parse_phase1_buy(
         venue: args.venue.as_deref(),
     })?;
 
+    phase1_input.portfolio_id = normalize_portfolio_override(args.portfolio_id.as_deref())?;
     Ok((phase1_input, intent))
 }
 
@@ -872,6 +949,7 @@ fn parse_phase1_input_for_confirmation_sell(
         &prices,
         args.venue.as_deref(),
     );
+    input.portfolio_id = normalize_portfolio_override(args.portfolio_id.as_deref())?;
     input.trailing_stop = parse_sell_trailing(args)?;
     Ok(input)
 }
@@ -892,6 +970,7 @@ fn parse_phase2_input_buy(args: &crate::cli::BrokerTradeBuyArgs) -> Result<Phase
     let order_type = order_type_label(args.order_type).to_string();
 
     Ok(Phase2Input {
+        portfolio_id: normalize_portfolio_override(args.portfolio_id.as_deref())?,
         confirmation_id,
         acknowledge_appropriateness_warning: args.acknowledge_appropriateness_warning,
         isin,
@@ -919,6 +998,7 @@ fn parse_phase2_input_sell(args: &crate::cli::BrokerTradeSellArgs) -> Result<Pha
     let order_type = order_type_label(args.order_type).to_string();
 
     Ok(Phase2Input {
+        portfolio_id: normalize_portfolio_override(args.portfolio_id.as_deref())?,
         confirmation_id,
         acknowledge_appropriateness_warning: false,
         isin,
@@ -955,9 +1035,19 @@ fn parse_buy_sizing_input(
         (Some(amount), None) => Ok(TradeSizingInput::Amount(parse_positive_numeric_input(
             &amount, "amount",
         )?)),
-        (None, Some(shares)) => Ok(TradeSizingInput::WholeShares(
-            parse_positive_whole_shares_input(&shares, "shares")?,
-        )),
+        (None, Some(shares)) => {
+            let normalized = normalize_decimal_str(&shares);
+            if !normalized.contains('.') {
+                return Ok(TradeSizingInput::WholeShares(
+                    parse_positive_whole_shares_input(&shares, "shares")?,
+                ));
+            }
+            let exact = TradeDecimal::parse(&normalized)?;
+            exact.eix_quantity()?;
+            Ok(TradeSizingInput::DecimalShares(
+                parse_positive_numeric_input(&shares, "shares")?,
+            ))
+        }
         _ => bail!("Trade input invalid: buy requires exactly one of --amount or --shares"),
     }
 }
@@ -984,13 +1074,13 @@ fn parse_positive_whole_shares_input(raw: &str, field: &str) -> Result<ParsedWho
     let normalized = normalize_decimal_str(&raw);
     let value = normalized.parse::<u64>().map_err(|_| {
         anyhow!(
-            "Trade input invalid: field '{}' must be a positive whole number",
+            "Trade input invalid: field '{}' must be a positive whole number below 1000000000",
             field
         )
     })?;
-    if value == 0 {
+    if value == 0 || value >= 1_000_000_000 {
         bail!(
-            "Trade input invalid: field '{}' must be a positive whole number",
+            "Trade input invalid: field '{}' must be a positive whole number below 1000000000",
             field
         );
     }
@@ -1010,6 +1100,7 @@ fn build_confirmation_phase1_input(
     venue: Option<&str>,
 ) -> ConfirmationPhase1Input {
     ConfirmationPhase1Input {
+        portfolio_id: None,
         side: side.to_string(),
         isin: isin.to_string(),
         amount: sizing.amount_raw().map(ToString::to_string),
@@ -1061,6 +1152,9 @@ fn assert_phase2_matches_phase1_input(
     phase2: &Phase2Input,
     phase1: &ConfirmationPhase1Input,
 ) -> Result<()> {
+    if phase2.portfolio_id != phase1.portfolio_id {
+        bail!("CONFIRMATION_FIELDS_MISMATCH: --portfolio-id does not match phase 1 input");
+    }
     if phase1.side != side_label(side) {
         bail!("CONFIRMATION_FIELDS_MISMATCH: --side does not match phase 1 input");
     }
@@ -1093,6 +1187,7 @@ fn assert_phase2_matches_phase1_input(
 
 fn prepare_trade(
     intent: &TradeIntent,
+    portfolio_id: Option<&str>,
     config: &AppConfig,
     session_manager: &mut SessionManager,
 ) -> Result<PreparedTrade> {
@@ -1110,9 +1205,22 @@ fn prepare_trade(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
-        None,
+        config,
+        portfolio_id,
     )?;
+
+    if portfolio_id.is_some() {
+        crate::broker::portfolios::discover(
+            session_manager,
+            env,
+            &env_cfg,
+            &mut session,
+            access_context,
+            config,
+            &ids.account_id,
+        )?
+        .ensure_supported(&ids.account_id, &ids.portfolio_id)?;
+    }
 
     let tradability_variables =
         trade_tradability_variables(&ids.account_id, &ids.portfolio_id, &intent.isin)?;
@@ -1146,13 +1254,16 @@ fn prepare_trade(
             .selected_venue_unavailability_reason
             .as_deref()
             .unwrap_or("No reason provided by backend");
-        bail!(
-            "TRADE_NOT_TRADABLE: {} trading is not available on venue '{}' (status={}): {}",
-            side_label(intent.side),
-            tradability_gate.selected_venue,
-            tradability_gate.selected_venue_status,
-            reason
-        );
+        bail!(ValidationFailure::new(
+            format!(
+                "TRADE_NOT_TRADABLE: {} trading is not available on venue '{}' (status={}): {}",
+                side_label(intent.side),
+                tradability_gate.selected_venue,
+                tradability_gate.selected_venue_status,
+                reason
+            ),
+            "The selected venue is unavailable for this trade"
+        ));
     }
 
     if intent.side == TradeSide::Sell {
@@ -1264,7 +1375,7 @@ fn prepare_trade(
         access_context,
         dpop_options,
         |token| {
-            execute_graphql(
+            execute_graphql_typed::<Box<RawValue>, _>(
                 &env_cfg.graphql_url,
                 token,
                 TRADE_SECURITY_TICK_QUERY,
@@ -1275,6 +1386,7 @@ fn prepare_trade(
             )
         },
     )?;
+    let quote_response = numeric::quote_response(&quote_response)?;
     let quote = parse_security_tick(&quote_response)?;
     if quote.is_outdated {
         bail!(
@@ -1288,8 +1400,13 @@ fn prepare_trade(
         let bid = quote.bid_price.ok_or_else(|| {
             anyhow!("Trade input invalid: trailing-stop requires a positive bid price")
         })?;
-        let calculated = trailing.initial_stop(bid)?;
-        let stop = intent.stop_price.unwrap_or(calculated);
+        let stop = match intent.stop_price {
+            Some(stop) => {
+                trailing.validate_distance(bid)?;
+                stop
+            }
+            None => trailing.initial_stop(bid)?,
+        };
         if !stop.is_finite() || stop <= 0.0 || stop >= bid {
             bail!(
                 "CONFIRMATION_FIELDS_MISMATCH: approved initial stop is no longer below the bid price; rerun phase 1"
@@ -1301,6 +1418,7 @@ fn prepare_trade(
     let issuer_document_links =
         parse_security_issuer_document_links(&quote_response, &intent.locale)?;
     let calculation = calculate_trade_quantities(&intent, &quote, &tradability_gate)?;
+    validate_fractional_buy_minimum(&intent, &calculation, &tradability_gate, &quote_response)?;
 
     let ex_ante_variables = trade_single_ex_ante_variables(SingleExAnteFields {
         person_id: &ids.account_id,
@@ -1308,6 +1426,7 @@ fn prepare_trade(
         isin: &intent.isin,
         side: intent.side,
         estimated_order_volume: calculation.estimated_order_volume,
+        estimated_order_volume_exact: calculation.estimated_order_volume_exact,
         number_of_shares: calculation.number_of_shares,
         venue: &tradability_gate.selected_venue,
         is_whole_position_sold: calculation.is_whole_position_sold,
@@ -1387,12 +1506,9 @@ fn prepare_trade(
             "estimate_price_basis": calculation.estimate_price_basis,
             "estimate_price": &estimate_price_formatted,
             "shares": &calculation.number_of_shares_str,
-            "estimated_order_volume_raw": canonical_decimal_from_f64(
-                calculation.estimated_order_volume_raw,
-            ),
-            "estimated_order_volume": canonical_decimal_from_f64(
-                calculation.estimated_order_volume,
-            ),
+            "estimated_order_volume_raw": format_order_volume(calculation.estimated_order_volume_exact, calculation.estimated_order_volume_raw),
+            "estimated_order_volume": format_order_volume(calculation.estimated_order_volume_exact, calculation.estimated_order_volume),
+            "exact_fractional_notional": calculation.estimated_order_volume_exact.is_some(),
             "is_whole_position_sold": calculation.is_whole_position_sold,
         },
         "tradability": {
@@ -1456,6 +1572,7 @@ fn prepare_trade(
         is_whole_position_sold: calculation.is_whole_position_sold,
         estimated_order_volume_raw: calculation.estimated_order_volume_raw,
         estimated_order_volume: calculation.estimated_order_volume,
+        estimated_order_volume_exact: calculation.estimated_order_volume_exact,
         ex_ante_costs,
         confirmation_fields,
         snapshot_payload,
@@ -1479,9 +1596,10 @@ fn calculate_trade_quantities(
 
     let (number_of_shares, number_of_shares_str, is_whole_position_sold) = match intent.side {
         TradeSide::Buy => {
-            if let Some(amount) = intent.amount {
+            if intent.amount.is_some() {
                 let amount_str = intent.amount_str.as_deref().unwrap_or(VALUE_NA);
-                let shares_u64 = market_buy_shares_from_amount(amount, sizing_price.price, false);
+                let shares_u64 = Decimal::parse(amount_str, 2, "amount")?
+                    .whole_shares(Decimal::from_f64(sizing_price.price, 10, "askPrice")?)?;
                 if shares_u64 == 0 {
                     bail!(
                         "ORDER_SIZE_BELOW_ONE_SHARE: amount {} {} is below one share at current {} {}\n{}",
@@ -1512,9 +1630,10 @@ fn calculate_trade_quantities(
                             .unwrap_or_else(|| value.to_string()),
                         false,
                     ),
-                    NumberOfShares::Decimal(_) => bail!(
-                        "Trade input invalid: buy flow requires whole-share quantity when sized by shares"
-                    ),
+                    NumberOfShares::Decimal(_) | NumberOfShares::Exact(_) => {
+                        let quantity = normalize_eix_fractional_quantity(intent, tradability_gate)?;
+                        (NumberOfShares::Exact(quantity), quantity.to_string(), false)
+                    }
                 }
             }
         }
@@ -1524,27 +1643,56 @@ fn calculate_trade_quantities(
             })?;
             let shares = match shares {
                 NumberOfShares::Decimal(value) => value,
+                NumberOfShares::Exact(value) => value.as_f64(),
                 NumberOfShares::Whole(_) => {
                     bail!("Trade input invalid: sell flow requires decimal share quantity")
                 }
             };
-            resolve_sell_trade_shares(
+            let resolved = resolve_sell_trade_shares(
                 shares,
                 intent.shares_str.as_deref(),
                 &tradability_gate.selected_venue,
                 tradability_gate.selected_venue_sellable.as_ref(),
                 tradability_gate.partial_fractional_enabled,
-            )?
+            )?;
+            let requested = SellQuantity::parse(
+                intent
+                    .shares_str
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("Trade input invalid: missing shares"))?,
+            )?;
+            // Eligibility fallback retains backend validation within the common
+            // submission bounds. Inventory comparisons remain lossless.
+            let fractional_quantity = if tradability_gate.selected_venue == "SEIX"
+                && tradability_gate.partial_fractional_enabled == Some(true)
+                && tradability_gate.fractional.instrument_eligible
+                && requested.is_fractional()
+            {
+                Some(TradeDecimal::parse(&requested.to_string())?.eix_quantity()?)
+            } else {
+                None
+            };
+            match fractional_quantity {
+                Some(quantity) => (
+                    NumberOfShares::Exact(quantity),
+                    quantity.to_string(),
+                    resolved.2,
+                ),
+                None => resolved,
+            }
         }
     };
 
-    let estimated_order_volume_raw = number_of_shares.as_f64() * estimate_price.price;
-    let estimated_order_volume =
-        round_estimated_order_volume_for_ex_ante(estimated_order_volume_raw);
-    if estimated_order_volume <= 0.0 {
-        bail!("EX_ANTE_COST_UNAVAILABLE: estimated order volume is not positive");
-    }
-
+    let quantity = Decimal::parse(&number_of_shares_str, 6, "shares")?;
+    let price = Decimal::from_f64(estimate_price.price, 10, "estimate_price")?;
+    let estimated_order_volume_exact = match number_of_shares {
+        NumberOfShares::Exact(_) => Some(quantity.exact_notional(price)?),
+        _ => None,
+    };
+    let (estimated_order_volume_raw, estimated_order_volume) = match estimated_order_volume_exact {
+        Some(exact) => (exact.as_f64(), exact.as_f64()),
+        None => quantity.notional(price)?,
+    };
     Ok(TradeCalculation {
         sizing_price_basis: sizing_price.basis,
         sizing_price_value: sizing_price.price,
@@ -1555,7 +1703,87 @@ fn calculate_trade_quantities(
         is_whole_position_sold,
         estimated_order_volume_raw,
         estimated_order_volume,
+        estimated_order_volume_exact,
     })
+}
+
+fn normalize_eix_fractional_quantity(
+    intent: &TradeIntent,
+    gate: &TradeTradabilityGate,
+) -> Result<TradeDecimal> {
+    if gate.selected_venue != "SEIX"
+        || gate.partial_fractional_enabled != Some(true)
+        || !gate.fractional.instrument_eligible
+    {
+        bail!(
+            "FRACTIONAL_TRADING_UNAVAILABLE: fractional orders require EIX and explicit portfolio and instrument eligibility; no venue is selected automatically to enable them"
+        );
+    }
+    let raw = intent
+        .shares_str
+        .as_deref()
+        .ok_or_else(|| anyhow!("Trade input invalid: missing fractional shares"))?;
+    TradeDecimal::parse(raw)?.eix_quantity()
+}
+
+fn validate_fractional_buy_minimum(
+    intent: &TradeIntent,
+    calculation: &TradeCalculation,
+    gate: &TradeTradabilityGate,
+    quote_response: &Value,
+) -> Result<()> {
+    // BUY uses Exact only for fractional input; never round it into minimum eligibility.
+    let NumberOfShares::Exact(quantity) = calculation.number_of_shares else {
+        return Ok(());
+    };
+    if intent.side != TradeSide::Buy {
+        return Ok(());
+    }
+    let minimum = gate.fractional.min_buy_amount.ok_or_else(|| {
+        anyhow!("FRACTIONAL_TRADING_UNAVAILABLE: missing valid fractional BUY minimum")
+    })?;
+    let tick = quote_response
+        .pointer("/account/brokerPortfolio/security/quoteTick")
+        .ok_or_else(|| anyhow!("Trade response invalid: missing exact quote"))?;
+    if tick.get("currency").and_then(Value::as_str) != Some("EUR") {
+        bail!("FRACTIONAL_TRADING_UNAVAILABLE: fractional BUY minimum requires an EUR quote");
+    }
+    // Reproduce the pricing policy using exact operands, before float conversion.
+    let mut price = TradeDecimal::from_json(
+        tick.get("askPrice")
+            .ok_or_else(|| anyhow!("Trade response invalid: missing askPrice"))?,
+    )?;
+    if matches!(intent.order_type.as_str(), "stop" | "stop-limit") {
+        let stop = exact_validated_numeric_input(
+            intent
+                .stop_price_str
+                .as_deref()
+                .ok_or_else(|| anyhow!("Trade input invalid: missing stop price"))?,
+        )?;
+        price = price.max(stop);
+    }
+    if matches!(intent.order_type.as_str(), "limit" | "stop-limit") {
+        let limit = exact_validated_numeric_input(
+            intent
+                .limit_price_str
+                .as_deref()
+                .ok_or_else(|| anyhow!("Trade input invalid: missing limit price"))?,
+        )?;
+        price = price.min(limit);
+    }
+    if quantity.checked_mul(price)? < minimum {
+        bail!("Trade input invalid: fractional BUY order value must be at least {minimum} EUR");
+    }
+    Ok(())
+}
+
+fn exact_validated_numeric_input(raw: &str) -> Result<TradeDecimal> {
+    let normalized = if let Some((mantissa, exponent)) = raw.split_once(['e', 'E']) {
+        format!("{}e{exponent}", normalize_decimal_str(mantissa))
+    } else {
+        normalize_decimal_str(raw)
+    };
+    TradeDecimal::from_json(&Value::String(normalized))
 }
 
 fn pricing_basis_display_name(basis: &str) -> &'static str {
@@ -1568,69 +1796,7 @@ fn pricing_basis_display_name(basis: &str) -> &'static str {
     }
 }
 
-fn place_order_headers(idempotency_key: &str) -> [(&'static str, &str); 2] {
-    [
-        ("X-SC-Idempotency-Id", idempotency_key),
-        ("X-SC-Order-Origin", "CLI"),
-    ]
-}
-
-fn submit_order(
-    trade_state: &TradeStateLock,
-    prepared: &PreparedTrade,
-    confirmation_id: &str,
-    confirmation_expires_at_epoch: i64,
-    config: &AppConfig,
-    session_manager: &mut SessionManager,
-) -> Result<Value> {
-    let dpop_options = crate::channel::current_dpop_runtime_options(config);
-    let dpop_options = &dpop_options;
-    crate::channel::require_current_channel(prepared.env)?;
-    let env_cfg = crate::channel::current_env_config();
-    let loaded = load_active_session(session_manager, prepared.env, &env_cfg, dpop_options)?;
-    let mut session = loaded.session;
-    let access_context = loaded.access_context;
-
-    let intent_hash = trade_intent_hash(TradeIntentHashInput {
-        env: prepared.env,
-        account_id: &prepared.account_id,
-        portfolio_id: &prepared.portfolio_id,
-        side: side_label(prepared.intent.side),
-        order_type: &prepared.intent.order_type,
-        isin: &prepared.intent.isin,
-        amount: prepared.intent.amount_str.as_deref(),
-        shares_input: prepared.intent.shares_str.as_deref(),
-        limit_price: prepared.intent.limit_price_str.as_deref(),
-        stop_price: prepared.intent.stop_price_str.as_deref(),
-        shares: &prepared.number_of_shares_str,
-        estimated_order_volume: &canonical_decimal_from_f64(prepared.estimated_order_volume),
-        venue: &prepared.confirmation_fields.venue,
-        trailing_stop: prepared.intent.trailing_stop.as_ref(),
-    });
-
-    let now_epoch = current_epoch_seconds();
-    if let Some(existing_submission) =
-        load_recent_submitted_attempt(prepared.env, &intent_hash, now_epoch)?
-    {
-        return Ok(json!({
-            "submitted": true,
-            "idempotency_key": existing_submission.idempotency_key,
-            "idempotency_reused": true,
-            "order_id": existing_submission.order_id,
-            "is_marketable": Value::Null,
-        }));
-    }
-
-    let attempt = start_or_reuse_attempt(trade_state, prepared.env, &intent_hash, now_epoch)?;
-
-    mark_trade_attempt_in_flight(
-        trade_state,
-        prepared.env,
-        &attempt.idempotency_key,
-        current_epoch_seconds(),
-    )
-    .context("Failed to persist trade attempt in-flight state")?;
-
+fn build_placement_variables(prepared: &PreparedTrade) -> Result<Box<RawValue>> {
     let place_order_variables = trade_place_order_variables(PlaceOrderFields {
         side: prepared.intent.side,
         portfolio_id: &prepared.portfolio_id,
@@ -1646,131 +1812,10 @@ fn submit_order(
         displayed_fill_probability: None,
         trailing_stop: prepared.intent.trailing_stop.as_ref(),
     })?;
-    let place_order_variables = sell_trade::order_variables(
+    sell_trade::order_variables(
         place_order_variables,
         (prepared.intent.side == TradeSide::Sell).then_some(prepared.number_of_shares_str.as_str()),
-    )?;
-
-    let submit_response = execute_with_refresh_retry(
-        session_manager,
-        prepared.env,
-        &env_cfg,
-        &mut session,
-        access_context,
-        dpop_options,
-        |token| {
-            execute_graphql_with_headers(
-                &env_cfg.graphql_url,
-                token,
-                TRADE_PLACE_ORDER_MUTATION,
-                &place_order_variables,
-                Some("placeOrder"),
-                access_context,
-                &place_order_headers(&attempt.idempotency_key),
-                dpop_options,
-            )
-        },
-    );
-
-    match submit_response {
-        Ok(response) => {
-            let order = parse_place_order_result(&response)?;
-            mark_trade_attempt_submitted(
-                trade_state,
-                prepared.env,
-                &attempt.idempotency_key,
-                &order.order_id,
-                current_epoch_seconds(),
-            )
-            .context("Failed to persist trade attempt submitted state")?;
-            Ok(json!({
-                "submitted": true,
-                "idempotency_key": attempt.idempotency_key,
-                "idempotency_reused": attempt.reused,
-                "order_id": order.order_id,
-                "is_marketable": order.is_marketable,
-            }))
-        }
-        Err(err) => {
-            let error_message = err.to_string();
-            let _ = mark_trade_attempt_failed(
-                trade_state,
-                prepared.env,
-                &attempt.idempotency_key,
-                &error_message,
-                current_epoch_seconds(),
-            );
-            if should_passthrough_order_submission_error(&error_message) {
-                return Err(err);
-            }
-            Err(anyhow!(format_order_submission_failed_message(
-                &error_message,
-                &attempt.idempotency_key,
-                confirmation_id,
-                confirmation_expires_at_epoch,
-            )))
-        }
-    }
-}
-
-fn should_passthrough_order_submission_error(error_message: &str) -> bool {
-    error_message.contains(LOCAL_READ_ONLY_ERROR_PREFIX)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OrderSubmissionFailureKind {
-    BackendResponse,
-    AmbiguousOutcome,
-}
-
-fn classify_order_submission_failure(error_message: &str) -> OrderSubmissionFailureKind {
-    let lower = error_message.to_lowercase();
-    if parse_graphql_http_error_status(error_message).is_some() {
-        return OrderSubmissionFailureKind::AmbiguousOutcome;
-    }
-
-    if error_message.contains("GraphQL returned errors") {
-        return OrderSubmissionFailureKind::BackendResponse;
-    }
-
-    if error_message.contains("Failed to call GraphQL endpoint")
-        || error_message.contains("Failed to parse GraphQL JSON response")
-        || error_message.contains("GraphQL response missing data")
-        || lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("connection")
-    {
-        return OrderSubmissionFailureKind::AmbiguousOutcome;
-    }
-
-    OrderSubmissionFailureKind::AmbiguousOutcome
-}
-
-fn parse_graphql_http_error_status(error_message: &str) -> Option<u16> {
-    error_message
-        .strip_prefix("GraphQL HTTP error ")
-        .and_then(|suffix| suffix.split_whitespace().next())
-        .and_then(|status| status.parse::<u16>().ok())
-}
-
-fn format_order_submission_failed_message(
-    error_message: &str,
-    idempotency_key: &str,
-    confirmation_id: &str,
-    confirmation_expires_at_epoch: i64,
-) -> String {
-    let error_message = error_message.trim_end_matches(['.', '!', '?']);
-    let retry_guidance = format!(
-        "confirmation id {confirmation_id} remains valid until epoch {confirmation_expires_at_epoch}; the same idempotency key {idempotency_key} will be reused"
-    );
-    match classify_order_submission_failure(error_message) {
-        OrderSubmissionFailureKind::BackendResponse => format!(
-            "ORDER_SUBMISSION_FAILED: {error_message}. The backend responded with an error, so treat this submit as failed. Do not blindly retry. If you intentionally retry this exact phase-2 submit, reuse the same confirmation while {retry_guidance}. If phase 2 then fails with a confirmation error, rerun phase 1."
-        ),
-        OrderSubmissionFailureKind::AmbiguousOutcome => format!(
-            "ORDER_SUBMISSION_FAILED: {error_message}. The submit outcome may be ambiguous. Check transactions or order status first. If the order is not present, retry this exact phase-2 submit while {retry_guidance}."
-        ),
-    }
+    )
 }
 
 fn required_flag_value<'a>(value: Option<&'a str>, flag: &str) -> Result<&'a str> {
@@ -1930,78 +1975,35 @@ fn canonical_required_upper(value: &str, field: &str) -> Result<String> {
 
 fn parse_positive_decimal_from_str(raw: &str, field: &str) -> Result<(f64, String)> {
     let normalized = normalize_decimal_str(raw);
-    let parsed = normalized.parse::<f64>().map_err(|_| {
-        anyhow!(
-            "Trade input invalid: field '{}' must be a positive decimal",
-            field
-        )
-    })?;
-    if !parsed.is_finite() || parsed <= 0.0 {
-        bail!(
-            "Trade input invalid: field '{}' must be a positive decimal",
-            field
-        );
-    }
+    let places = match field {
+        "amount" => 2,
+        "shares" => 6,
+        _ => 4,
+    };
+    let parsed = Decimal::parse(&normalized, places, field)?.as_f64();
     Ok((parsed, normalized))
 }
 
-pub(crate) fn normalize_decimal_str(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "0".to_string();
-    }
-    if trimmed.eq_ignore_ascii_case(VALUE_NA) {
-        return VALUE_NA.to_string();
-    }
-
-    let mut chars = trimmed.chars();
-    let negative = matches!(chars.next(), Some('-'));
-    let unsigned = if negative || trimmed.starts_with('+') {
-        &trimmed[1..]
-    } else {
-        trimmed
-    };
-
-    if unsigned.is_empty() {
-        return "0".to_string();
-    }
-
-    let parts = unsigned.split('.').collect::<Vec<_>>();
-    if parts.len() > 2
-        || !parts
-            .iter()
-            .all(|segment| segment.chars().all(|ch| ch.is_ascii_digit()))
-    {
-        return trimmed.to_string();
-    }
-
-    let integer_raw = parts[0].trim_start_matches('0');
-    let integer = if integer_raw.is_empty() {
-        "0"
-    } else {
-        integer_raw
-    };
-    let fraction = if parts.len() == 2 {
-        parts[1].trim_end_matches('0')
-    } else {
-        ""
-    };
-
-    let mut normalized = if fraction.is_empty() {
-        integer.to_string()
-    } else {
-        format!("{integer}.{fraction}")
-    };
-
-    if negative && normalized != "0" {
-        normalized = format!("-{normalized}");
-    }
-
-    normalized
+pub(crate) fn canonical_decimal_from_f64(value: f64) -> String {
+    SellQuantity::parse(&value.to_string())
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| value.to_string())
 }
 
-pub(crate) fn canonical_decimal_from_f64(value: f64) -> String {
-    normalize_decimal_str(&format!("{:.8}", value))
+pub(crate) fn format_order_volume(exact: Option<TradeDecimal>, legacy: f64) -> String {
+    exact
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| canonical_decimal_from_f64(legacy))
+}
+
+fn check_prepared_order_volume(
+    policy: &TradeControlsPolicy,
+    prepared: &PreparedTrade,
+) -> Result<()> {
+    match prepared.estimated_order_volume_exact {
+        Some(value) => policy.check_exact_order_volume(value),
+        None => policy.check_estimated_order_volume(prepared.estimated_order_volume),
+    }
 }
 
 fn canonical_cost_value(raw: &str) -> String {
@@ -2011,6 +2013,9 @@ fn canonical_cost_value(raw: &str) -> String {
     }
     if trimmed.eq_ignore_ascii_case(VALUE_NA) {
         return VALUE_NA.to_string();
+    }
+    if trimmed.contains(['e', 'E']) {
+        return normalize_numeric_decimal(trimmed).unwrap_or_else(|| trimmed.to_string());
     }
     normalize_decimal_str(trimmed)
 }
@@ -2055,27 +2060,6 @@ fn intent_checksum_payload(input: IntentChecksumInput<'_>) -> Value {
         "trailing_stop": input.trailing_stop,
         "venue_override": input.venue_override,
     })
-}
-
-fn build_phase2_command_template(
-    confirmation_id: &str,
-    phase1_input: &ConfirmationPhase1Input,
-    requires_appropriateness_warning_acknowledgement: bool,
-    json_mode: bool,
-) -> String {
-    build_phase2_command_template_from_module(
-        confirmation_id,
-        phase1_input,
-        requires_appropriateness_warning_acknowledgement,
-        json_mode,
-    )
-}
-
-fn build_phase1_command_template(
-    phase1_input: &ConfirmationPhase1Input,
-    json_mode: bool,
-) -> String {
-    build_phase1_command_template_from_module(phase1_input, json_mode)
 }
 
 fn build_result_payload(prepared: &PreparedTrade, order_submission: Option<Value>) -> Value {
@@ -2159,60 +2143,11 @@ pub(crate) fn render_trade_cancel_text(payload: &Value) -> Vec<String> {
     ]
 }
 
-fn confirmation_id_from_nonce_and_checksum(nonce: &str, checksum: &str) -> String {
-    let digest = sha256_hex(format!("{nonce}:{checksum}").as_bytes());
-    format!("scb1_{}", &digest[..26])
-}
-
-struct TradeIntentHashInput<'a> {
-    trailing_stop: Option<&'a TrailingStop>,
-    env: TargetEnv,
-    account_id: &'a str,
-    portfolio_id: &'a str,
-    side: &'a str,
-    order_type: &'a str,
-    isin: &'a str,
-    amount: Option<&'a str>,
-    shares_input: Option<&'a str>,
-    limit_price: Option<&'a str>,
-    stop_price: Option<&'a str>,
-    shares: &'a str,
-    estimated_order_volume: &'a str,
-    venue: &'a str,
-}
-
-fn trade_intent_hash(input: TradeIntentHashInput<'_>) -> String {
-    let payload = json!({
-        "env": input.env.as_str(),
-        "account_id": input.account_id,
-        "portfolio_id": input.portfolio_id,
-        "side": input.side,
-        "order_type": input.order_type,
-        "isin": input.isin,
-        "amount": input.amount,
-        "shares_input": input.shares_input,
-        "limit_price": input.limit_price,
-        "stop_price": input.stop_price,
-        "trailing_stop": input.trailing_stop,
-        "shares": input.shares,
-        "estimated_order_volume": input.estimated_order_volume,
-        "venue": input.venue,
-    });
-    sha256_hex(payload.to_string().as_bytes())
-}
-
 fn current_epoch_seconds() -> i64 {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -2281,113 +2216,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn place_order_headers_include_idempotency_and_cli_origin() {
-        assert_eq!(
-            place_order_headers("idem-123"),
-            [
-                ("X-SC-Idempotency-Id", "idem-123"),
-                ("X-SC-Order-Origin", "CLI"),
-            ]
-        );
-    }
-
-    #[test]
-    fn order_submission_failed_message_avoids_double_periods() {
-        let message = format_order_submission_failed_message(
-            "GraphQL returned errors for placeOrder (code: UNEXPECTED).",
-            "4251d813-d33b-49c9-9a9c-f93fca0b501b",
-            "scb1_test",
-            1_777_777_777,
-        );
-
-        assert!(!message.contains(".."));
-        assert!(message.starts_with(
-            "ORDER_SUBMISSION_FAILED: GraphQL returned errors for placeOrder (code: UNEXPECTED)."
-        ));
-    }
-
-    #[test]
-    fn local_read_only_order_submission_errors_are_not_wrapped() {
-        assert!(should_passthrough_order_submission_error(
-            "ORDER_SUBMISSION_FAILED: ignored prefix LOCAL_READ_ONLY: local read-only mode blocks write operation 'placeOrder'."
-        ));
-        assert!(should_passthrough_order_submission_error(
-            "LOCAL_READ_ONLY: local read-only mode blocks write operation 'placeOrder'."
-        ));
-        assert!(!should_passthrough_order_submission_error("timeout"));
-    }
-
-    #[test]
-    fn order_submission_failed_message_treats_graphql_errors_as_backend_responses() {
-        let message = format_order_submission_failed_message(
-            "GraphQL returned errors for placeOrder (code: UNEXPECTED).",
-            "4251d813-d33b-49c9-9a9c-f93fca0b501b",
-            "scb1_test",
-            1_777_777_777,
-        );
-        assert!(message.contains("The backend responded with an error"));
-        assert!(message.contains("Do not blindly retry"));
-        assert!(message.contains("If phase 2 then fails with a confirmation error, rerun phase 1"));
-        assert!(message.contains("confirmation id scb1_test remains valid until epoch 1777777777"));
-    }
-
-    #[test]
-    fn order_submission_failed_message_treats_transport_timeouts_as_ambiguous() {
-        let message = format_order_submission_failed_message(
-            "Failed to call GraphQL endpoint: operation timed out.",
-            "4251d813-d33b-49c9-9a9c-f93fca0b501b",
-            "scb1_test",
-            1_777_777_777,
-        );
-        assert!(message.contains("The submit outcome may be ambiguous"));
-        assert!(message.contains("Check transactions or order status first"));
-    }
-
-    #[test]
-    fn classify_order_submission_failure_detects_backend_response_errors() {
-        assert_eq!(
-            classify_order_submission_failure(
-                "GraphQL returned errors for placeOrder (code: UNEXPECTED)"
-            ),
-            OrderSubmissionFailureKind::BackendResponse
-        );
-    }
-
-    #[test]
-    fn classify_order_submission_failure_detects_ambiguous_outcomes() {
-        assert_eq!(
-            classify_order_submission_failure("GraphQL HTTP error 400 during placeOrder"),
-            OrderSubmissionFailureKind::AmbiguousOutcome
-        );
-        assert_eq!(
-            classify_order_submission_failure("GraphQL HTTP error 503 during placeOrder"),
-            OrderSubmissionFailureKind::AmbiguousOutcome
-        );
-        assert_eq!(
-            classify_order_submission_failure("GraphQL HTTP error during placeOrder"),
-            OrderSubmissionFailureKind::AmbiguousOutcome
-        );
-        assert_eq!(
-            classify_order_submission_failure(
-                "Failed to call GraphQL endpoint: operation timed out"
-            ),
-            OrderSubmissionFailureKind::AmbiguousOutcome
-        );
-        assert_eq!(
-            classify_order_submission_failure("Failed to parse GraphQL JSON response"),
-            OrderSubmissionFailureKind::AmbiguousOutcome
-        );
-        assert_eq!(
-            classify_order_submission_failure("GraphQL response missing data"),
-            OrderSubmissionFailureKind::AmbiguousOutcome
-        );
-        assert_eq!(
-            classify_order_submission_failure("connection reset by peer"),
-            OrderSubmissionFailureKind::AmbiguousOutcome
-        );
-    }
-
     fn sample_session() -> Session {
         Session {
             access_token: "test-token".to_string(),
@@ -2416,6 +2244,7 @@ mod tests {
                 pkcs11: None,
             },
             trade_controls: None,
+            access_controls: None,
         }
     }
 
@@ -2552,6 +2381,393 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    fn eix_tradability_response() -> Value {
+        let mut response: Value =
+            serde_json::from_str(&trade_preparation_tradability_response("SEIX")).unwrap();
+        let portfolio = &mut response["data"]["account"]["brokerPortfolio"];
+        portfolio["featureFlags"]["fractionalOrderQuantity"] = json!(true);
+        let security = &mut portfolio["security"];
+        security["featuresByVenue"] = json!([{"venue": "SEIX", "features": {
+            "isFractionalTradingEligible": true, "minBuySingleOrderAmount": 1
+        }}]);
+        for field in ["buyTradabilityForTrading", "sellTradabilityForTrading"] {
+            security[field]["venues"] = json!([{
+                "venue": "SEIX", "tradabilityStatus": "TRADABLE_WITHOUT_APPROPRIATENESS"
+            }]);
+        }
+        security["inventory"]["position"]["sellableByVenue"] =
+            json!([{"venue": "SEIX", "sellable": 10}]);
+        response
+    }
+
+    fn fractional_calculation_fixture(
+        side: TradeSide,
+        shares: &str,
+    ) -> (TradeIntent, SecurityTick, TradeTradabilityGate, Value) {
+        let mut intent = trade_intent_for_preparation_test(side, Some("eix"));
+        intent.amount = None;
+        intent.amount_str = None;
+        intent.shares = Some(NumberOfShares::Decimal(shares.parse().unwrap()));
+        intent.shares_str = Some(shares.into());
+        let response = eix_tradability_response();
+        let gate = parse_tradability_gate(&response["data"], side, Some("SEIX")).unwrap();
+        let quote: Value = serde_json::from_str(&trade_preparation_tick_response(10.0)).unwrap();
+        let tick = parse_security_tick(&quote["data"]).unwrap();
+        (intent, tick, gate, quote["data"].clone())
+    }
+
+    #[test]
+    fn eix_fractional_eligibility_fails_closed_for_missing_malformed_or_ambiguous_flags() {
+        for invalid in [Value::Null, json!(false), json!("true"), json!(1)] {
+            for location in [
+                "/data/account/brokerPortfolio/featureFlags/fractionalOrderQuantity",
+                "/data/account/brokerPortfolio/security/featuresByVenue/0/features/isFractionalTradingEligible",
+            ] {
+                let mut response = eix_tradability_response();
+                *response.pointer_mut(location).unwrap() = invalid.clone();
+                let gate = parse_tradability_gate(&response["data"], TradeSide::Buy, Some("SEIX"))
+                    .unwrap();
+                let (intent, quote, _, _) = fractional_calculation_fixture(TradeSide::Buy, "1.2");
+                assert!(
+                    calculate_trade_quantities(&intent, &quote, &gate)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("FRACTIONAL_TRADING_UNAVAILABLE")
+                );
+            }
+        }
+        for entries in [
+            json!([]),
+            json!([{"venue": "XETR", "features": {"isFractionalTradingEligible": true}}]),
+            json!([{"venue": "SEIX", "features": {"isFractionalTradingEligible": true}}, {"venue": "SEIX", "features": {"isFractionalTradingEligible": true}}]),
+        ] {
+            let mut response = eix_tradability_response();
+            response["data"]["account"]["brokerPortfolio"]["security"]["featuresByVenue"] = entries;
+            let gate =
+                parse_tradability_gate(&response["data"], TradeSide::Buy, Some("SEIX")).unwrap();
+            assert!(!gate.fractional.instrument_eligible);
+        }
+    }
+
+    #[test]
+    fn eix_fractional_minimum_is_required_only_for_fractional_buys() {
+        for (side, shares, allowed) in [
+            (TradeSide::Buy, "0.1", false),
+            (TradeSide::Buy, "0.999999", false),
+            (TradeSide::Sell, "0.01", true),
+            (TradeSide::Buy, "1", true),
+        ] {
+            let (mut intent, quote, mut gate, raw_quote) =
+                fractional_calculation_fixture(side, shares);
+            if shares == "1" {
+                intent.shares = Some(NumberOfShares::Whole(1));
+            }
+            let calculation = calculate_trade_quantities(&intent, &quote, &gate).unwrap();
+            gate.fractional.min_buy_amount = None;
+            assert_eq!(
+                validate_fractional_buy_minimum(&intent, &calculation, &gate, &raw_quote).is_ok(),
+                allowed
+            );
+        }
+    }
+
+    #[test]
+    fn eix_fractional_sell_preserves_exact_holdings_and_full_liquidation() {
+        for (raw, sellable, expected_whole) in [
+            ("1.234567", "1.234567", Some(true)),
+            ("1.234567", "1.234566", None),
+            ("1.234567", "1.2346", Some(false)),
+            ("0.999999", "1", Some(false)),
+            ("0.999949", "1", Some(false)),
+            ("0.000001", "1", Some(false)),
+        ] {
+            let (intent, quote, mut gate, _) = fractional_calculation_fixture(TradeSide::Sell, raw);
+            gate.selected_venue_sellable = Some(SellQuantity::parse(sellable).unwrap());
+            let result = calculate_trade_quantities(&intent, &quote, &gate);
+            if let Some(whole) = expected_whole {
+                let calculation = result.unwrap();
+                assert_eq!(calculation.number_of_shares_str, raw);
+                assert_eq!(calculation.is_whole_position_sold, whole);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("exceed sellable"));
+            }
+        }
+    }
+
+    #[test]
+    fn eix_fractional_minimum_checks_exact_threshold_and_order_type_price() {
+        for (order_type, shares, ask, stop, limit, allowed) in [
+            ("market", "0.1", "9.999999", "11", "10", false),
+            ("market", "0.1", "10", "11", "10", true),
+            ("market", "0.1", "10.000001", "11", "10", true),
+            ("market", "0.999999", "0.999999", "1", "1", false),
+            ("market", "0.999999", "1", "1", "1", false),
+            ("stop", "0.1", "9", "11", "10", true),
+            ("limit", "0.1", "11", "12", "9.5", false),
+            ("stop-limit", "0.1", "9", "11", "10", true),
+            ("stop-limit", "0.1", "9", "11", "9.5", false),
+            ("stop", "0.1", "11", "9", "10", true),
+            ("limit", "0.1", "9", "11", "10", false),
+            ("stop-limit", "0.1", "9", "+11", "1e1", true),
+            ("stop-limit", "0.1", "9", "+.11e2", ".1e2", true),
+            ("limit", "0.1", "11", "11", ".5", false),
+        ] {
+            let (mut intent, mut quote, gate, mut raw_quote) =
+                fractional_calculation_fixture(TradeSide::Buy, shares);
+            intent.order_type = order_type.into();
+            intent.limit_price = Some(limit.parse().unwrap());
+            intent.stop_price = Some(stop.parse().unwrap());
+            intent.limit_price_str = Some(limit.into());
+            intent.stop_price_str = Some(stop.into());
+            quote.ask_price = Some(ask.parse().unwrap());
+            raw_quote["account"]["brokerPortfolio"]["security"]["quoteTick"]["askPrice"] =
+                serde_json::from_str(ask).unwrap();
+            let calculation = calculate_trade_quantities(&intent, &quote, &gate).unwrap();
+            assert_eq!(
+                validate_fractional_buy_minimum(&intent, &calculation, &gate, &raw_quote).is_ok(),
+                allowed,
+                "{order_type}: {shares} shares at {ask}/{stop}/{limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_sell_preserves_accepted_scientific_notation_without_fractional_gate() {
+        for raw in ["1e0", "+1e0", ".1e1", "+.1e1"] {
+            for venue in ["SEIX", "MUNC", "XETR"] {
+                let (intent, quote, mut gate, _) =
+                    fractional_calculation_fixture(TradeSide::Sell, raw);
+                gate.fractional = Default::default();
+                gate.selected_venue = venue.into();
+                let calculation = calculate_trade_quantities(&intent, &quote, &gate).unwrap();
+                assert_eq!(calculation.number_of_shares_str, raw);
+                assert_eq!(calculation.number_of_shares, NumberOfShares::Decimal(1.0));
+            }
+        }
+    }
+
+    #[test]
+    fn eix_fractional_precision_matches_preview_confirmation_and_raw_order_requests() {
+        for side in [TradeSide::Buy, TradeSide::Sell] {
+            for order_type in ["market", "limit", "stop", "stop-limit"] {
+                assert_eix_fractional_flow(side, order_type, "1.234567", 10.0, None);
+                assert_eix_fractional_flow(side, order_type, "0.000001", 1_000_000.0, None);
+            }
+        }
+        assert_eix_fractional_flow(TradeSide::Sell, "market", "0.000001", 10.0, None);
+        assert_eix_fractional_flow(TradeSide::Sell, "market", "0.000001", 0.001, None);
+        assert_eix_fractional_flow(TradeSide::Sell, "trailing-stop", "1.234567", 10.0, None);
+        assert_eix_fractional_flow(TradeSide::Sell, "trailing-stop", "1.234567", 0.001001, None);
+    }
+
+    #[test]
+    fn eix_fractional_confirmation_revalidates_eligibility_and_holdings() {
+        for (side, path, value, error) in [
+            (
+                TradeSide::Buy,
+                "/featureFlags/fractionalOrderQuantity",
+                json!(false),
+                "FRACTIONAL_TRADING_UNAVAILABLE",
+            ),
+            (
+                TradeSide::Buy,
+                "/security/featuresByVenue/0/features/isFractionalTradingEligible",
+                json!(false),
+                "FRACTIONAL_TRADING_UNAVAILABLE",
+            ),
+            (
+                TradeSide::Sell,
+                "/security/inventory/position/sellableByVenue/0/sellable",
+                json!(1.234566),
+                "exceed sellable",
+            ),
+            (
+                TradeSide::Buy,
+                "/security/featuresByVenue/0/features/minBuySingleOrderAmount",
+                json!(20),
+                "must be at least",
+            ),
+        ] {
+            assert_eix_fractional_flow(
+                side,
+                "market",
+                "1.234567",
+                10.0,
+                Some((path, value, error)),
+            );
+        }
+    }
+
+    #[test]
+    fn eix_fractional_confirmation_identity_distinguishes_six_decimal_quantities() {
+        let checksum = |raw: &str| {
+            checksum_for_payload(&intent_checksum_payload(IntentChecksumInput {
+                env: crate::channel::current_env(),
+                account_id: "person-1",
+                portfolio_id: "portfolio-1",
+                side: "buy",
+                order_type: "market",
+                isin: "DE0007100000",
+                amount: None,
+                shares: Some(raw),
+                limit_price: None,
+                stop_price: None,
+                venue_override: Some("SEIX"),
+                trailing_stop: None,
+            }))
+        };
+        let first = checksum("1.234567");
+        let second = checksum("1.234568");
+        assert_ne!(first, second);
+        assert_ne!(
+            confirmation_id_from_nonce_and_checksum("same-preview-nonce", &first),
+            confirmation_id_from_nonce_and_checksum("same-preview-nonce", &second)
+        );
+    }
+
+    fn assert_eix_fractional_flow(
+        side: TradeSide,
+        order_type: &str,
+        shares: &str,
+        price: f64,
+        gate_change: Option<(&str, Value, &str)>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut server = Server::new();
+        let _channel_guard = TestChannelGuard::for_server(&server);
+        let _cfg_guard = EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().to_string());
+        let config = sample_config();
+        ensure_runtime_dpop_key(&config);
+        let mut sessions = SessionManager::new(&config).unwrap();
+        sessions
+            .save_active(&sample_stored_session(crate::channel::current_env()))
+            .unwrap();
+        let prices = match order_type {
+            "limit" => format!(" --limit-price {price}"),
+            "stop" => format!(" --stop-price {price}"),
+            "stop-limit" => format!(" --stop-price {price} --limit-price {price}"),
+            "trailing-stop" => " --trail-percent 5".to_string(),
+            _ => String::new(),
+        };
+        let command = format!(
+            "sc broker trade {} --isin DE0007100000 --shares {shares} --venue eix --order-type {order_type}{prices} --json",
+            side_label(side)
+        );
+        let unexpected = server
+            .mock("POST", "/")
+            .match_body(Matcher::Regex("placeOrder".into()))
+            .with_status(500)
+            .expect(0)
+            .create();
+        let mut tradability = eix_tradability_response();
+        let mut quote: Value =
+            serde_json::from_str(&trade_preparation_tick_response(10.0)).unwrap();
+        quote["data"]["account"]["brokerPortfolio"]["security"]["quoteTick"]["askPrice"] =
+            json!(price);
+        quote["data"]["account"]["brokerPortfolio"]["security"]["quoteTick"]["bidPrice"] =
+            json!(price);
+        let quantity = TradeDecimal::parse(shares).unwrap();
+        let estimate_price = if order_type == "trailing-stop" {
+            // Expected submitted stops, including a quote whose old floating
+            // calculation produced 0.0009509499999999999.
+            match price {
+                10.0 => 9.5,
+                0.001001 => 0.001,
+                _ => panic!("add the expected rounded stop for {price}"),
+            }
+        } else {
+            price
+        };
+        let volume = quantity
+            .checked_mul(TradeDecimal::from_json(&json!(estimate_price)).unwrap())
+            .unwrap();
+        let mut replay = command;
+        for phase in 1..=2 {
+            let mut expected_error = None;
+            if phase == 2
+                && let Some((path, value, error)) = &gate_change
+            {
+                *tradability["data"]["account"]["brokerPortfolio"]
+                    .pointer_mut(path)
+                    .unwrap() = value.clone();
+                expected_error = Some(*error);
+            }
+            let blocked = expected_error.is_some();
+            let mocks = [
+                mock_trade_read(&mut server, "ResolveBrokerIds", json!({"id": "person-1"}),
+                    json!({"data": {"account": {"id": "person-1", "brokerPortfolios": [{"id": "portfolio-1", "configuration": "SINGLE"}]}}}).to_string()),
+                mock_trade_read(&mut server, "getTradingTradability", json!({"personId": "person-1", "portfolioId": "portfolio-1", "isin": "DE0007100000"}), tradability.to_string()),
+                server.mock("POST", "/")
+                    .match_header("authorization", expected_authorization_header())
+                    .match_body(graphql_variables_matcher("getSecurityTick", json!({"personId": "person-1", "portfolioId": "portfolio-1", "isin": "DE0007100000", "source": "SEIX", "includeYearToDate": false})))
+                    .with_status(200).with_header("content-type", "application/json")
+                    .with_body(quote.to_string())
+                    .expect(usize::from(!blocked || side.is_buy())).create(),
+            ];
+            let costs = server.mock("POST", "/")
+                .match_body(Matcher::AllOf(vec![
+                    graphql_variables_matcher("getSingleTradeExAnteCost", json!({
+                        "personId": "person-1", "portfolioId": "portfolio-1", "isin": "DE0007100000",
+                        "side": side.as_graphql(), "venue": "SEIX", "numberOfShares": quantity,
+                        "estimatedOrderVolume": volume, "isWholePositionSold": false
+                    })),
+                    Matcher::Regex(format!(r#""numberOfShares":{}[,}}]"#, shares.replace('.', r"\."))),
+                ]))
+                .with_status(200).with_header("content-type", "application/json")
+                .with_body(trade_preparation_ex_ante_response()).expect(if blocked { 0 } else { 1 }).create();
+            let mut order = json!({"isin": "DE0007100000", "side": side.as_graphql(), "venue": "SEIX", "currency": "EUR", "numberOfShares": quantity});
+            if order_type.contains("limit") {
+                order["limitPrice"] = json!(price);
+            }
+            if order_type.contains("stop") {
+                order["stopPrice"] = json!(estimate_price);
+            }
+            if order_type == "trailing-stop" {
+                order["trailingStopData"] = json!({"trailType": "PERCENTAGE", "trailOffset": 5.0});
+            }
+            let placement = server.mock("POST", "/")
+                .match_body(Matcher::AllOf(vec![
+                    graphql_variables_matcher("placeOrder", json!({"portfolioId": "portfolio-1", "isBuy": side.is_buy(), "input": order})),
+                    Matcher::Regex(format!(r#""numberOfShares":{}[,}}]"#, shares.replace('.', r"\."))),
+                ]))
+                .with_status(200).with_header("content-type", "application/json")
+                .with_body(json!({"data": {"placeOrder": {"brokerPortfolio": {"id": "portfolio-1"}, "orderData": {"orderId": "fractional-order", "isMarketable": true}}}}).to_string())
+                .expect(usize::from(phase >= 2 && !blocked)).create();
+            let result = execute_test_trade_command(&replay, &config, &mut sessions);
+            if let Some(expected_error) = expected_error {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(expected_error), "{error}");
+            } else {
+                let result = result.expect("fractional flow");
+                assert_eq!(result["result"]["calculation"]["shares"], shares);
+                assert_eq!(result["result"]["intent"]["shares"], shares);
+                assert_eq!(
+                    result["result"]["calculation"]["estimated_order_volume"],
+                    volume.to_string()
+                );
+                if phase == 1 {
+                    let id = result["confirmation"]["id"].as_str().unwrap();
+                    let saved = load_confirmation(id).unwrap().unwrap();
+                    assert_eq!(saved.fields.shares, shares);
+                    assert_eq!(saved.phase1_input.shares.as_deref(), Some(shares));
+                    replay = result["confirmation"]["phase_2_command_template_json"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                }
+            }
+            for mock in mocks {
+                mock.assert();
+                mock.remove();
+            }
+            costs.assert();
+            costs.remove();
+            placement.assert();
+            placement.remove();
+        }
+        unexpected.assert();
     }
 
     fn trade_preparation_ex_ante_response() -> String {
@@ -2705,6 +2921,7 @@ mod tests {
 
         let prepared = prepare_trade(
             &trade_intent_for_preparation_test(side, venue_override),
+            None,
             &config,
             &mut session_manager,
         )
@@ -2795,6 +3012,7 @@ mod tests {
                 .create();
             let error = prepare_trade(
                 &trade_intent_for_preparation_test(TradeSide::Buy, None),
+                None,
                 &config,
                 &mut session_manager,
             )
@@ -2845,6 +3063,346 @@ mod tests {
                 venue,
                 80.0,
             );
+        }
+    }
+
+    #[test]
+    fn trade_portfolio_override_round_trips_without_changing_context() {
+        for (side, sizing, selected, supported_at_confirmation) in [
+            ("buy", "--amount 500", true, true),
+            ("buy", "--shares 3", false, true),
+            ("sell", "--shares 2", true, true),
+            ("sell", "--shares 2", false, false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut server = Server::new();
+            let _channel = TestChannelGuard::for_server(&server);
+            let _config_dir =
+                EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().to_string());
+            let config = sample_config();
+            ensure_runtime_dpop_key(&config);
+            let mut sessions = SessionManager::new(&config).unwrap();
+            sessions
+                .save_active(&sample_stored_session(crate::channel::current_env()))
+                .unwrap();
+            if selected {
+                crate::broker_context::save_context(crate::broker_context::BrokerContext {
+                    account_id: "person-1".to_string(),
+                    portfolio_id: Some("portfolio-2".to_string()),
+                })
+                .unwrap();
+            }
+            let context_path = crate::broker_context::context_file_path().unwrap();
+            let context_before = std::fs::read(&context_path).ok();
+            let discovery = server
+                .mock("POST", "/")
+                .match_body(graphql_variables_matcher(
+                    "ResolveBrokerIds",
+                    json!({"id": "person-1"}),
+                ))
+                .with_body(
+                    json!({"data": {"account": {"id": "person-1", "brokerPortfolios": [
+                        {"id": "portfolio-1", "configuration": "SINGLE"},
+                        {"id": "portfolio-2", "configuration": "SINGLE"}
+                    ]}}})
+                    .to_string(),
+                )
+                .expect(1)
+                .create();
+            let tradability = server
+                .mock("POST", "/")
+                .match_body(graphql_variables_matcher(
+                    "getTradingTradability",
+                    json!({"personId": "person-1", "portfolioId": "portfolio-1"}),
+                ))
+                .with_body(trade_preparation_tradability_response("XETR"))
+                .expect(if supported_at_confirmation { 2 } else { 1 })
+                .create();
+            let tick = server
+                .mock("POST", "/")
+                .match_body(graphql_variables_matcher(
+                    "getSecurityTick",
+                    json!({"personId": "person-1", "portfolioId": "portfolio-1", "source": "XETR"}),
+                ))
+                .with_body(trade_preparation_tick_response(50.0))
+                .expect(if supported_at_confirmation { 2 } else { 1 })
+                .create();
+            let costs = server
+                .mock("POST", "/")
+                .match_body(graphql_variables_matcher(
+                    "getSingleTradeExAnteCost",
+                    json!({"personId": "person-1", "portfolioId": "portfolio-1", "venue": "XETR"}),
+                ))
+                .with_body(trade_preparation_ex_ante_response())
+                .expect(if supported_at_confirmation { 2 } else { 1 })
+                .create();
+            let no_submit = server
+                .mock("POST", "/")
+                .match_body(Matcher::Regex("placeOrder".to_string()))
+                .expect(0)
+                .create();
+            let command = format!(
+                "sc broker trade {side} --isin DE0007100000 {sizing} --portfolio-id portfolio-1 --json"
+            );
+            let preview = execute_test_trade_command(&command, &config, &mut sessions).unwrap();
+            assert_eq!(preview["portfolio_id"], "portfolio-1");
+            assert_eq!(preview["resolution"]["portfolio"], "explicit");
+            assert_eq!(std::fs::read(&context_path).ok(), context_before);
+            for key in [
+                "command_template",
+                "phase_1_command_template_json",
+                "phase_2_command_template_json",
+            ] {
+                assert!(
+                    preview["confirmation"][key]
+                        .as_str()
+                        .unwrap()
+                        .contains("--portfolio-id portfolio-1")
+                );
+            }
+            let id = preview["confirmation"]["id"].as_str().unwrap();
+            assert_eq!(
+                load_confirmation(id)
+                    .unwrap()
+                    .unwrap()
+                    .phase1_input
+                    .portfolio_id
+                    .as_deref(),
+                Some("portfolio-1")
+            );
+            discovery.assert();
+            discovery.remove();
+            no_submit.assert();
+            no_submit.remove();
+
+            crate::broker_context::save_context(crate::broker_context::BrokerContext {
+                account_id: "person-1".to_string(),
+                portfolio_id: Some("portfolio-3".to_string()),
+            })
+            .unwrap();
+            let context_after_switch = std::fs::read(&context_path).unwrap();
+            let confirm = preview["confirmation"]["command_template"]
+                .as_str()
+                .unwrap();
+            let no_requests = server.mock("POST", "/").expect(0).create();
+            let confirmation_path = tmp.path().join("trade_confirmation_v2.json");
+            let confirmation_before = std::fs::read(&confirmation_path).unwrap();
+            let mut restricted = config.clone();
+            restricted.access_controls = Some(crate::config::AccessControlsConfig {
+                allowed_broker_portfolio_ids: Some(vec!["portfolio-2".into()]),
+            });
+            let error =
+                execute_test_trade_command(confirm, &restricted, &mut sessions).unwrap_err();
+            assert_eq!(
+                crate::machine::classify_error(&error).code,
+                "broker_portfolio_not_allowed"
+            );
+            assert_eq!(
+                std::fs::read(&confirmation_path).unwrap(),
+                confirmation_before
+            );
+            for mismatched in [
+                confirm.replace(" --portfolio-id portfolio-1", ""),
+                confirm.replace("--portfolio-id portfolio-1", "--portfolio-id portfolio-2"),
+            ] {
+                let error =
+                    execute_test_trade_command(&mismatched, &config, &mut sessions).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("CONFIRMATION_FIELDS_MISMATCH: --portfolio-id"),
+                    "{error}"
+                );
+                assert!(
+                    load_confirmation(id)
+                        .unwrap()
+                        .unwrap()
+                        .consumed_at_epoch
+                        .is_none()
+                );
+            }
+            no_requests.assert();
+            no_requests.remove();
+            let discovery = server.mock("POST", "/")
+                .match_body(graphql_variables_matcher("ResolveBrokerIds", json!({"id": "person-1"})))
+                .with_body(json!({"data": {"account": {"id": "person-1", "brokerPortfolios": [
+                    {"id": "portfolio-1", "configuration": if supported_at_confirmation { "SINGLE" } else { "JUNIOR" }}
+                ]}}}).to_string()).expect(1).create();
+            let submit = server.mock("POST", "/")
+                .match_body(graphql_variables_matcher("placeOrder", json!({"portfolioId": "portfolio-1", "input": {"side": side.to_uppercase(), "venue": "XETR"}})))
+                .with_body(json!({"data": {"placeOrder": {"brokerPortfolio": {"id": "portfolio-1"}, "orderData": {"orderId": "order-1", "isMarketable": true}}}}).to_string())
+                .expect(usize::from(supported_at_confirmation)).create();
+            let result = execute_test_trade_command(confirm, &config, &mut sessions);
+            if !supported_at_confirmation {
+                let error = result.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("accessible supported personal portfolio"),
+                    "{error}"
+                );
+                assert!(
+                    load_confirmation(id)
+                        .unwrap()
+                        .unwrap()
+                        .consumed_at_epoch
+                        .is_none()
+                );
+                discovery.assert();
+                tradability.assert();
+                tick.assert();
+                costs.assert();
+                submit.assert();
+                continue;
+            }
+            let result = result.unwrap();
+            assert_eq!(result["portfolio_id"], "portfolio-1");
+            assert_eq!(result["result"]["order_submission"]["order_id"], "order-1");
+            assert_eq!(std::fs::read(&context_path).unwrap(), context_after_switch);
+            assert!(
+                load_confirmation(id)
+                    .unwrap()
+                    .unwrap()
+                    .consumed_at_epoch
+                    .is_some()
+            );
+            discovery.assert();
+            tradability.assert();
+            tick.assert();
+            costs.assert();
+            submit.assert();
+        }
+    }
+
+    #[test]
+    fn trade_confirmation_rechecks_current_portfolio_access_without_consuming_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut server = Server::new();
+        let _channel = TestChannelGuard::for_server(&server);
+        let _dir = EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().into());
+        let mut config = sample_config();
+        ensure_runtime_dpop_key(&config);
+        let mut sessions = SessionManager::new(&config).unwrap();
+        sessions
+            .save_active(&sample_stored_session(crate::channel::current_env()))
+            .unwrap();
+        crate::broker_context::save_context(crate::broker_context::BrokerContext {
+            account_id: "person-1".into(),
+            portfolio_id: Some("portfolio-1".into()),
+        })
+        .unwrap();
+        let tradability = server
+            .mock("POST", "/")
+            .match_body(graphql_variables_matcher(
+                "getTradingTradability",
+                json!({"portfolioId":"portfolio-1"}),
+            ))
+            .with_body(trade_preparation_tradability_response("XETR"))
+            .expect(1)
+            .create();
+        let tick = server
+            .mock("POST", "/")
+            .match_body(graphql_variables_matcher(
+                "getSecurityTick",
+                json!({"portfolioId":"portfolio-1"}),
+            ))
+            .with_body(trade_preparation_tick_response(50.0))
+            .expect(1)
+            .create();
+        let costs = server
+            .mock("POST", "/")
+            .match_body(graphql_variables_matcher(
+                "getSingleTradeExAnteCost",
+                json!({"portfolioId":"portfolio-1"}),
+            ))
+            .with_body(trade_preparation_ex_ante_response())
+            .expect(1)
+            .create();
+        let preview = execute_test_trade_command(
+            "sc broker trade buy --isin DE0007100000 --amount 500 --json",
+            &config,
+            &mut sessions,
+        )
+        .unwrap();
+        tradability.assert();
+        tradability.remove();
+        tick.assert();
+        tick.remove();
+        costs.assert();
+        costs.remove();
+        let before = std::fs::read(tmp.path().join("trade_confirmation_v2.json")).unwrap();
+        crate::broker_context::save_context(crate::broker_context::BrokerContext {
+            account_id: "person-1".into(),
+            portfolio_id: Some("portfolio-2".into()),
+        })
+        .unwrap();
+        config.access_controls = Some(crate::config::AccessControlsConfig {
+            allowed_broker_portfolio_ids: Some(vec!["portfolio-1".into()]),
+        });
+        let no_requests = server.mock("POST", "/").expect(0).create();
+        let error = execute_test_trade_command(
+            preview["confirmation"]["command_template"]
+                .as_str()
+                .unwrap(),
+            &config,
+            &mut sessions,
+        )
+        .unwrap_err();
+        assert_eq!(
+            crate::machine::classify_error(&error).code,
+            "broker_portfolio_not_allowed"
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("trade_confirmation_v2.json")).unwrap(),
+            before
+        );
+        no_requests.assert();
+    }
+
+    #[test]
+    fn trade_portfolio_override_rejects_unsupported_selection_before_preparation() {
+        for side in ["buy", "sell"] {
+            for portfolios in [
+                json!([{"id": "portfolio-1", "configuration": "JUNIOR"}]),
+                json!([{"id": "portfolio-1"}]),
+                json!([{"id": "another-portfolio", "configuration": "SINGLE"}]),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let mut server = Server::new();
+                let _channel = TestChannelGuard::for_server(&server);
+                let _config_dir =
+                    EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().to_string());
+                let config = sample_config();
+                ensure_runtime_dpop_key(&config);
+                let mut sessions = SessionManager::new(&config).unwrap();
+                sessions
+                    .save_active(&sample_stored_session(crate::channel::current_env()))
+                    .unwrap();
+                let discovery = mock_trade_read(&mut server, "ResolveBrokerIds", json!({"id": "person-1"}),
+                    json!({"data": {"account": {"id": "person-1", "brokerPortfolios": portfolios}}}).to_string());
+                let forbidden = server
+                    .mock("POST", "/")
+                    .match_body(Matcher::Regex(
+                        "getTradingTradability|getSecurityTick|getSingleTradeExAnteCost|placeOrder"
+                            .to_string(),
+                    ))
+                    .expect(0)
+                    .create();
+                let command = format!(
+                    "sc broker trade {side} --isin DE0007100000 --shares 2 --portfolio-id portfolio-1 --json"
+                );
+                let error =
+                    execute_test_trade_command(&command, &config, &mut sessions).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("accessible supported personal portfolio"),
+                    "{error}"
+                );
+                discovery.assert();
+                forbidden.assert();
+                assert!(!crate::broker_context::context_file_path().unwrap().exists());
+            }
         }
     }
 
@@ -2941,6 +3499,7 @@ mod tests {
             .create();
 
         let phase1_args = crate::cli::BrokerTradeBuyArgs {
+            portfolio_id: None,
             isin: Some("DE0007100000".to_string()),
             amount: None,
             shares: Some("3".to_string()),
@@ -3031,6 +3590,7 @@ mod tests {
 
         let phase2 = execute_broker_trade_buy(
             crate::cli::BrokerTradeBuyArgs {
+                portfolio_id: None,
                 isin: Some("DE0007100000".to_string()),
                 amount: None,
                 shares: Some("3".to_string()),
@@ -3122,7 +3682,11 @@ mod tests {
     }
 
     #[cfg(any(unix, windows))]
-    fn assert_overlapping_confirmations(unknown_first_outcome: bool) {
+    fn assert_overlapping_confirmations(
+        side: &str,
+        unknown_first_outcome: bool,
+        fault: Option<&'static str>,
+    ) {
         use std::sync::{Arc, Mutex, mpsc};
         use std::time::Duration;
 
@@ -3152,7 +3716,7 @@ mod tests {
                 .with_body(response).expect(reads).create()
         }).collect();
         let preview = execute_test_trade_command(
-            "sc broker trade buy --isin DE0007100000 --shares 2 --venue gettex --json",
+            &format!("sc broker trade {side} --isin DE0007100000 --shares 2 --venue gettex --json"),
             &config,
             &mut manager,
         )
@@ -3188,6 +3752,7 @@ mod tests {
             .create();
         let run = |command: String| {
             std::thread::spawn(move || {
+                crate::broker::trade::confirmation::FAIL_WRITE.with(|slot| slot.set(fault));
                 let config = sample_config();
                 let mut manager = SessionManager::new(&config).unwrap();
                 execute_test_trade_command(&command, &config, &mut manager)
@@ -3195,37 +3760,50 @@ mod tests {
         };
         let first = run(command.clone());
         submitted_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        let key = crate::broker::trade::attempt::load_attempt(crate::channel::current_env())
+        let key = load_confirmation(confirmation_id)
             .unwrap()
             .unwrap()
+            .submission
             .idempotency_key;
-        let retry_order = server
+        let contended_order = server
             .mock("POST", "/")
             .match_body(Matcher::PartialJson(json!({"operation_name":"placeOrder"})))
             .match_header("X-SC-Idempotency-Id", key.as_str())
             .with_header("content-type", "application/json")
-            .with_body(response)
-            .expect(usize::from(unknown_first_outcome))
+            .with_body(response.clone())
+            .expect(0)
             .create();
         let (started_tx, started_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
+        let contended_command = command.clone();
         let second = std::thread::spawn(move || {
             let config = sample_config();
             let mut manager = SessionManager::new(&config).unwrap();
             started_tx.send(()).unwrap();
-            let result = execute_test_trade_command(&command, &config, &mut manager);
+            let result = execute_test_trade_command(&contended_command, &config, &mut manager);
             done_tx.send(()).unwrap();
             result
         });
         started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        let completed_early = done_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+        let completed_early = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
         release_tx.send(()).unwrap();
         let first_result = first.join().unwrap();
         let second_result = second.join().unwrap();
         assert!(
-            !completed_early,
-            "second confirmation must wait for the active submission"
+            completed_early,
+            "a contended confirmation must fail without waiting for the active submission"
         );
+        let busy = second_result.unwrap_err();
+        assert_eq!(
+            crate::machine::classify_error(&busy).code,
+            "trade_submission_busy"
+        );
+        assert!(
+            busy.to_string()
+                .contains("No placement request was sent in this call")
+        );
+        contended_order.assert();
+        contended_order.remove();
         if unknown_first_outcome {
             assert!(
                 first_result
@@ -3233,48 +3811,75 @@ mod tests {
                     .to_string()
                     .contains("ORDER_SUBMISSION_FAILED")
             );
-            let result = second_result.unwrap();
+            // A distinct later call remains eligible once the caller has reconciled.
+            let retry_order = server
+                .mock("POST", "/")
+                .match_body(Matcher::PartialJson(json!({"operation_name":"placeOrder"})))
+                .match_header("X-SC-Idempotency-Id", key.as_str())
+                .with_header("content-type", "application/json")
+                .with_body(response)
+                .expect(1)
+                .create();
+            let result = execute_test_trade_command(&command, &config, &mut manager).unwrap();
             assert_eq!(result["result"]["order_submission"]["idempotency_key"], key);
             assert_eq!(
                 result["result"]["order_submission"]["idempotency_reused"],
                 true
             );
+            retry_order.assert();
         } else {
             assert_eq!(
                 first_result.unwrap()["result"]["order_submission"]["order_id"],
                 "order-1"
             );
-            assert!(
-                second_result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("CONFIRMATION_ALREADY_USED")
-            );
+            let error = execute_test_trade_command(&command, &config, &mut manager).unwrap_err();
+            if fault == Some("submitted") {
+                assert_eq!(
+                    crate::machine::classify_error(&error).code,
+                    "trade_reconciliation_required"
+                );
+            } else {
+                assert!(error.to_string().contains("CONFIRMATION_ALREADY_USED"));
+            }
         }
-        assert!(
+        assert_eq!(
             load_confirmation(confirmation_id)
                 .unwrap()
                 .unwrap()
                 .consumed_at_epoch
-                .is_some()
+                .is_some(),
+            fault.is_none()
         );
         for mock in read_mocks {
             mock.assert();
         }
         first_order.assert();
-        retry_order.assert();
     }
 
     #[cfg(any(unix, windows))]
     #[test]
     fn overlapping_confirmations_submit_once() {
-        assert_overlapping_confirmations(false);
+        for side in ["buy", "sell"] {
+            assert_overlapping_confirmations(side, false, None);
+        }
     }
 
     #[cfg(any(unix, windows))]
     #[test]
-    fn overlapping_confirmations_reuse_the_key_after_an_unknown_outcome() {
-        assert_overlapping_confirmations(true);
+    fn contended_confirmation_cannot_become_a_retry_but_a_later_call_reuses_the_key() {
+        for side in ["buy", "sell"] {
+            assert_overlapping_confirmations(side, true, None);
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn overlapping_confirmations_do_not_replay_after_known_success_save_failures() {
+        for side in ["buy", "sell"] {
+            for fault in ["submitted", "consumed"] {
+                assert_overlapping_confirmations(side, false, Some(fault));
+            }
+        }
     }
 
     #[test]
@@ -3328,19 +3933,28 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(classified.exit_code, 10);
-        assert!(!tmp.path().join("trade_confirmation.json").exists());
-        assert!(!tmp.path().join("trade_attempt.json").exists());
+        assert!(!tmp.path().join("trade_confirmation_v2.json").exists());
         resolve.assert();
         tradability.assert();
         quote.assert();
         order.assert();
     }
 
-    fn fractional_sell_response(venue: &str, sellable: &str, flag: Option<Value>) -> String {
+    fn fractional_sell_response(
+        venue: &str,
+        sellable: &str,
+        flag: Option<Value>,
+        instrument_eligible: bool,
+    ) -> String {
         let mut response: Value =
             serde_json::from_str(&trade_preparation_tradability_response(venue)).unwrap();
         let portfolio = &mut response["data"]["account"]["brokerPortfolio"];
         portfolio["security"]["id"] = json!("US0000000001");
+        if instrument_eligible {
+            portfolio["security"]["featuresByVenue"] = json!([{
+                "venue": "SEIX", "features": {"isFractionalTradingEligible": true}
+            }]);
+        }
         if let Some(flag) = flag {
             portfolio["featureFlags"]["fractionalOrderQuantity"] = flag;
         }
@@ -3359,6 +3973,7 @@ mod tests {
         sellable: &str,
         flag: Option<Value>,
         drift: Option<(&str, Option<Value>)>,
+        instrument_eligible: bool,
     ) {
         let tmp = tempfile::tempdir().unwrap();
         let mut server = Server::new();
@@ -3378,7 +3993,7 @@ mod tests {
             &mut server,
             "getTradingTradability",
             json!({"portfolioId":"portfolio-1"}),
-            fractional_sell_response(venue, sellable, flag.clone()),
+            fractional_sell_response(venue, sellable, flag.clone(), instrument_eligible),
         );
         let mut tick: Value =
             serde_json::from_str(&trade_preparation_tick_response(100.0)).unwrap();
@@ -3420,8 +4035,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            preview["result"]["calculation"]["shares"],
-            normalize_decimal_str(shares)
+            SellQuantity::parse(preview["result"]["calculation"]["shares"].as_str().unwrap())
+                .unwrap(),
+            SellQuantity::parse(shares).unwrap()
         );
         assert_eq!(
             preview["result"]["calculation"]["is_whole_position_sold"],
@@ -3430,27 +4046,27 @@ mod tests {
         first.assert();
         first.remove();
         let confirmation_id = preview["confirmation"]["id"].as_str().unwrap();
+        let stored = load_confirmation(confirmation_id).unwrap().unwrap();
+        assert_eq!(stored.phase1_input.shares.as_deref(), Some(shares));
         let (fresh_sellable, fresh_flag) = drift.clone().unwrap_or((sellable, flag));
         let fresh = mock_trade_read(
             &mut server,
             "getTradingTradability",
             json!({"portfolioId":"portfolio-1"}),
-            fractional_sell_response(venue, fresh_sellable, fresh_flag),
+            fractional_sell_response(venue, fresh_sellable, fresh_flag, instrument_eligible),
         );
-        let attempt_file = tmp.path().join("trade_attempt.json");
+        let attempt_file = tmp.path().join("trade_confirmation_v2.json");
         let existing_attempt = if drift.is_some() {
-            let attempt = start_or_reuse_attempt(
+            crate::broker::trade::confirmation::record_submission_state(
                 &TradeStateLock::acquire().unwrap(),
-                crate::channel::current_env(),
-                "existing-uncertain-attempt",
-                current_epoch_seconds(),
+                confirmation_id,
+                SubmissionState::InFlight {},
             )
             .unwrap();
-            mark_trade_attempt_in_flight(
+            crate::broker::trade::confirmation::record_submission_state(
                 &TradeStateLock::acquire().unwrap(),
-                crate::channel::current_env(),
-                &attempt.idempotency_key,
-                current_epoch_seconds(),
+                confirmation_id,
+                SubmissionState::Retryable {},
             )
             .unwrap();
             Some(std::fs::read(&attempt_file).unwrap())
@@ -3468,9 +4084,13 @@ mod tests {
             let error = result.unwrap_err();
             assert_eq!(
                 crate::machine::classify_error(&error).code,
-                "trade_fractional_sell_unsupported",
+                "trade_reconciliation_required",
                 "{error:#}"
             );
+            let classified = crate::machine::classify_error(&error);
+            assert!(classified.hints.join(" ").contains("support"));
+            assert!(!classified.hints.join(" ").contains("request a new preview"));
+            assert!(crate::machine::human_error_message(&error).contains(confirmation_id));
             assert!(
                 load_confirmation(confirmation_id)
                     .unwrap()
@@ -3507,14 +4127,24 @@ mod tests {
                 ("2", "2.5", Some(json!(false))),
                 ("1.5", "2.5", None),
                 ("1.5", "2.5", Some(json!("false"))),
-                (
-                    "1.00000000000000001",
-                    "2.50000000000000001",
-                    Some(json!(true)),
-                ),
+                ("1.000001", "2.50000000000000001", Some(json!(true))),
             ] {
-                assert_fractional_sell_flow(venue, shares, sellable, flag, None);
+                assert_fractional_sell_flow(venue, shares, sellable, flag, None, false);
             }
+        }
+    }
+
+    #[test]
+    fn eligible_eix_sell_preserves_bounded_liquidation_and_deferred_policy() {
+        for (shares, sellable, flag) in [
+            ("1.000001", "1.000001", Some(json!(true))),
+            ("2.5", "2.5", Some(json!(false))),
+            ("1.5", "2.5", None),
+            ("1.5", "2.5", Some(json!("false"))),
+            ("+.25e1", "2.5", Some(json!(true))),
+            ("15e-1", "2.5", Some(json!(true))),
+        ] {
+            assert_fractional_sell_flow("SEIX", shares, sellable, flag, None, true);
         }
     }
 
@@ -3526,6 +4156,7 @@ mod tests {
             "2.5",
             Some(json!(true)),
             Some(("2.5", Some(json!(false)))),
+            true,
         );
         assert_fractional_sell_flow(
             "MUNC",
@@ -3533,6 +4164,7 @@ mod tests {
             "2.5",
             Some(json!(false)),
             Some(("3.5", Some(json!(false)))),
+            false,
         );
     }
 
@@ -3763,6 +4395,7 @@ mod tests {
             }
             StopLimitFlowOutcome::Expired => {
                 stored.expires_at_epoch = current_epoch_seconds() - 1;
+                stored.created_at_epoch = stored.expires_at_epoch - CONFIRMATION_TTL_SECONDS;
                 upsert_confirmation(
                     &TradeStateLock::acquire().unwrap(),
                     stored.clone(),
@@ -3770,12 +4403,26 @@ mod tests {
                 )
                 .unwrap();
             }
-            StopLimitFlowOutcome::Consumed => mark_confirmation_consumed(
-                &TradeStateLock::acquire().unwrap(),
-                confirmation_id,
-                current_epoch_seconds(),
-            )
-            .unwrap(),
+            StopLimitFlowOutcome::Consumed => {
+                let state = TradeStateLock::acquire().unwrap();
+                crate::broker::trade::confirmation::record_submission_state(
+                    &state,
+                    confirmation_id,
+                    SubmissionState::InFlight {},
+                )
+                .unwrap();
+                crate::broker::trade::confirmation::record_submission_state(
+                    &state,
+                    confirmation_id,
+                    SubmissionState::Submitted {
+                        order_id: "order-1".into(),
+                        is_marketable: None,
+                    },
+                )
+                .unwrap();
+                mark_confirmation_consumed(&state, confirmation_id, current_epoch_seconds())
+                    .unwrap();
+            }
             StopLimitFlowOutcome::MissingAcknowledgement => {
                 replay = replay.replace(" --acknowledge-appropriateness-warning", "")
             }
@@ -4953,6 +5600,7 @@ mod tests {
                 selected_venue_unavailability_reason: None,
                 selected_venue_sellable: None,
                 partial_fractional_enabled: None,
+                fractional: Default::default(),
             },
             compliance_decision: crate::trade::TradeComplianceDecision::not_required(),
             warning_json: json!({
@@ -4985,6 +5633,7 @@ mod tests {
             is_whole_position_sold: false,
             estimated_order_volume_raw: 454.1049,
             estimated_order_volume: 454.1049,
+            estimated_order_volume_exact: None,
             ex_ante_costs: json!({
                 "id": "cost-id",
                 "entryCosts": {
@@ -5037,6 +5686,7 @@ mod tests {
             selected_venue_sellable: matches!(side, TradeSide::Sell)
                 .then(|| SellQuantity::parse("5").unwrap()),
             partial_fractional_enabled: None,
+            fractional: Default::default(),
         }
     }
 
@@ -5309,8 +5959,9 @@ mod tests {
             intent_checksum: prepared.intent_checksum.clone(),
             nonce: "nonce".to_string(),
             created_at_epoch: 1,
-            expires_at_epoch: 2,
+            expires_at_epoch: 1 + CONFIRMATION_TTL_SECONDS,
             consumed_at_epoch: None,
+            submission: Submission::new(),
             env: prepared.env.as_str().to_string(),
             account_id: prepared.account_id.clone(),
             portfolio_id: prepared.portfolio_id.clone(),
@@ -5321,6 +5972,7 @@ mod tests {
             warning_version: prepared.warning_version_for_order.clone(),
             requires_appropriateness_warning_acknowledgement: false,
             phase1_input: ConfirmationPhase1Input {
+                portfolio_id: None,
                 side: ORDER_SIDE_BUY.to_string(),
                 isin: prepared.intent.isin.clone(),
                 amount: prepared.intent.amount_str.clone(),
@@ -5404,6 +6056,21 @@ mod tests {
     }
 
     #[test]
+    fn phase2_snapshot_check_canonicalizes_exponent_form_costs() {
+        let mut prepared = sample_prepared_trade_for_phase2_validation();
+        let stored = sample_trade_confirmation_for_phase2_validation(&prepared);
+        let exponent_total: Value = serde_json::from_str("4.6e-1").unwrap();
+        let exponent_amount: Value = serde_json::from_str("1.2e-1").unwrap();
+
+        prepared.ex_ante_costs["entryCosts"]["total"]["amount"] = exponent_total.clone();
+        prepared.ex_ante_costs["entryCosts"]["serviceCosts"]["amount"] = exponent_amount;
+        prepared.confirmation_fields.entry_total = canonical_cost_from_json(Some(&exponent_total));
+
+        ensure_phase2_snapshot_matches(&prepared, &stored)
+            .expect("equivalent exponent-form costs should match the phase 1 snapshot");
+    }
+
+    #[test]
     fn phase2_snapshot_check_allows_matching_absence_of_nullable_effect_on_return_amounts() {
         let mut prepared = sample_prepared_trade_for_phase2_validation();
         let mut stored = sample_trade_confirmation_for_phase2_validation(&prepared);
@@ -5459,6 +6126,7 @@ mod tests {
         let mut stored = sample_trade_confirmation_for_phase2_validation(&prepared);
         stored.requires_appropriateness_warning_acknowledgement = true;
         let phase2 = Phase2Input {
+            portfolio_id: None,
             confirmation_id: "scb1_test".to_string(),
             acknowledge_appropriateness_warning: false,
             isin: "DE0007100000".to_string(),
@@ -5493,6 +6161,7 @@ mod tests {
     #[test]
     fn build_phase2_intent_uses_phase2_values() {
         let phase2 = Phase2Input {
+            portfolio_id: None,
             confirmation_id: "scb1_test".to_string(),
             acknowledge_appropriateness_warning: false,
             isin: "de0007100000".to_string(),
@@ -5510,6 +6179,7 @@ mod tests {
             trailing_stop: None,
         };
         let phase1 = ConfirmationPhase1Input {
+            portfolio_id: None,
             side: ORDER_SIDE_BUY.to_string(),
             isin: "de0007100000".to_string(),
             amount: Some("500.00".to_string()),
@@ -5534,6 +6204,7 @@ mod tests {
     #[test]
     fn phase1_and_phase2_normalize_trailing_zero_amounts_identically() {
         let phase1_args = crate::cli::BrokerTradeBuyArgs {
+            portfolio_id: None,
             isin: Some("DE0007100000".to_string()),
             amount: Some("250.20".to_string()),
             shares: None,
@@ -5546,6 +6217,7 @@ mod tests {
             json: true,
         };
         let phase2_args = crate::cli::BrokerTradeBuyArgs {
+            portfolio_id: None,
             isin: Some("DE0007100000".to_string()),
             amount: Some("250.20".to_string()),
             shares: None,
@@ -5580,6 +6252,7 @@ mod tests {
     #[test]
     fn phase1_and_phase2_canonicalize_equivalent_venue_inputs() {
         let buy_args = |venue: &str, confirm: Option<&str>| crate::cli::BrokerTradeBuyArgs {
+            portfolio_id: None,
             isin: Some("DE0007100000".to_string()),
             amount: Some("250.20".to_string()),
             shares: None,
@@ -5613,6 +6286,7 @@ mod tests {
     #[test]
     fn build_phase2_intent_supports_buy_shares() {
         let phase2 = Phase2Input {
+            portfolio_id: None,
             confirmation_id: "scb1_test".to_string(),
             acknowledge_appropriateness_warning: false,
             isin: "de0007100000".to_string(),
@@ -5630,6 +6304,7 @@ mod tests {
             trailing_stop: None,
         };
         let phase1 = ConfirmationPhase1Input {
+            portfolio_id: None,
             side: ORDER_SIDE_BUY.to_string(),
             isin: "de0007100000".to_string(),
             amount: None,
@@ -5655,6 +6330,7 @@ mod tests {
     #[test]
     fn build_phase2_intent_normalizes_warning_query_locale_without_mutating_intent_locale() {
         let phase2 = Phase2Input {
+            portfolio_id: None,
             confirmation_id: "scb1_test".to_string(),
             acknowledge_appropriateness_warning: false,
             isin: "de0007100000".to_string(),
@@ -5672,6 +6348,7 @@ mod tests {
             trailing_stop: None,
         };
         let phase1 = ConfirmationPhase1Input {
+            portfolio_id: None,
             side: ORDER_SIDE_BUY.to_string(),
             isin: "de0007100000".to_string(),
             amount: Some("500.00".to_string()),
@@ -5712,32 +6389,32 @@ mod tests {
     #[test]
     fn resolve_sell_trade_shares_marks_partial_sale_when_shares_are_below_sellable() {
         let (shares, shares_str, whole) = resolve_sell_trade_shares(
-            2.0,
-            Some("2"),
-            "MUNC",
-            Some(&SellQuantity::parse("2.5").unwrap()),
+            1000.0,
+            Some("1000"),
+            "XETR",
+            Some(&SellQuantity::parse("1000.000001").unwrap()),
             None,
         )
         .expect("shares should resolve");
 
-        assert_eq!(shares, NumberOfShares::Decimal(2.0));
-        assert_eq!(shares_str, "2");
+        assert_eq!(shares, NumberOfShares::Decimal(1000.0));
+        assert_eq!(shares_str, "1000");
         assert!(!whole);
     }
 
     #[test]
     fn resolve_sell_trade_shares_rejects_requested_shares_above_sellable() {
         let err = resolve_sell_trade_shares(
-            3.0,
-            Some("3"),
+            1000.000001,
+            Some("1000.000001"),
             "MUNC",
-            Some(&SellQuantity::parse("2.5").unwrap()),
+            Some(&SellQuantity::parse("1000").unwrap()),
             None,
         )
         .expect_err("oversell should fail");
         assert!(
             err.to_string()
-                .contains("shares 3 exceed sellable quantity 2.5 on venue 'MUNC'")
+                .contains("shares 1000.000001 exceed sellable quantity 1000 on venue 'MUNC'")
         );
     }
 
@@ -5754,6 +6431,7 @@ mod tests {
     #[test]
     fn assert_phase2_matches_phase1_rejects_limit_price_mismatch() {
         let phase2 = Phase2Input {
+            portfolio_id: None,
             confirmation_id: "scb1_test".to_string(),
             acknowledge_appropriateness_warning: false,
             isin: "DE0007100000".to_string(),
@@ -5771,6 +6449,7 @@ mod tests {
             trailing_stop: None,
         };
         let phase1 = ConfirmationPhase1Input {
+            portfolio_id: None,
             side: ORDER_SIDE_BUY.to_string(),
             isin: "DE0007100000".to_string(),
             amount: Some("500".to_string()),
@@ -5791,6 +6470,7 @@ mod tests {
     #[test]
     fn assert_phase2_matches_phase1_rejects_stop_price_mismatch() {
         let phase2 = Phase2Input {
+            portfolio_id: None,
             confirmation_id: "scb1_test".to_string(),
             acknowledge_appropriateness_warning: false,
             isin: "DE0007100000".to_string(),
@@ -5808,6 +6488,7 @@ mod tests {
             trailing_stop: None,
         };
         let phase1 = ConfirmationPhase1Input {
+            portfolio_id: None,
             side: ORDER_SIDE_BUY.to_string(),
             isin: "DE0007100000".to_string(),
             amount: Some("500".to_string()),
@@ -5831,6 +6512,7 @@ mod tests {
         let mut stored = sample_trade_confirmation_for_phase2_validation(&prepared);
         stored.requires_appropriateness_warning_acknowledgement = true;
         let mut phase2 = Phase2Input {
+            portfolio_id: None,
             confirmation_id: "scb1_test".to_string(),
             acknowledge_appropriateness_warning: false,
             isin: "DE0007100000".to_string(),
@@ -5880,6 +6562,7 @@ mod tests {
     #[test]
     fn parse_phase1_intent_buy_accepts_derivative_isin() {
         let args = crate::cli::BrokerTradeBuyArgs {
+            portfolio_id: None,
             isin: Some("DE000HSBC123".to_string()),
             amount: Some("500".to_string()),
             shares: None,
@@ -5905,6 +6588,7 @@ mod tests {
     #[test]
     fn parse_phase1_sell_canonicalizes_gettex_alias_for_intent_and_confirmation() {
         let args = crate::cli::BrokerTradeSellArgs {
+            portfolio_id: None,
             isin: Some("DE000HSBC123".to_string()),
             shares: Some("3".to_string()),
             order_type: crate::cli::BrokerTradeOrderType::Market,
@@ -5928,6 +6612,7 @@ mod tests {
     #[test]
     fn parse_phase1_intent_buy_accepts_shares_input() {
         let args = crate::cli::BrokerTradeBuyArgs {
+            portfolio_id: None,
             isin: Some("DE000HSBC123".to_string()),
             amount: None,
             shares: Some("3".to_string()),
@@ -5953,8 +6638,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_phase1_intent_buy_keeps_large_whole_share_input_exact() {
-        let args = crate::cli::BrokerTradeBuyArgs {
+    fn parse_phase1_intent_buy_rejects_oversized_whole_share_input() {
+        let mut args = crate::cli::BrokerTradeBuyArgs {
+            portfolio_id: None,
             isin: Some("DE000HSBC123".to_string()),
             amount: None,
             shares: Some("9007199254740993".to_string()),
@@ -5967,18 +6653,21 @@ mod tests {
             json: true,
         };
 
-        let intent = parse_phase1_intent_buy(&args).expect("phase 1 intent");
-
-        assert_eq!(
-            intent.shares,
-            Some(NumberOfShares::Whole(9_007_199_254_740_993))
-        );
-        assert_eq!(intent.shares_str.as_deref(), Some("9007199254740993"));
+        for shares in ["1000000000", "9007199254740993"] {
+            args.shares = Some(shares.to_string());
+            let error = parse_phase1_intent_buy(&args).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("positive whole number below 1000000000")
+            );
+        }
     }
 
     #[test]
     fn parse_phase1_intent_buy_rejects_both_amount_and_shares() {
         let args = crate::cli::BrokerTradeBuyArgs {
+            portfolio_id: None,
             isin: Some("DE000HSBC123".to_string()),
             amount: Some("500".to_string()),
             shares: Some("3".to_string()),
@@ -5998,6 +6687,7 @@ mod tests {
     #[test]
     fn parse_phase1_intent_buy_requires_amount_or_shares() {
         let args = crate::cli::BrokerTradeBuyArgs {
+            portfolio_id: None,
             isin: Some("DE000HSBC123".to_string()),
             amount: None,
             shares: None,
@@ -6015,28 +6705,50 @@ mod tests {
     }
 
     #[test]
-    fn parse_phase1_intent_buy_rejects_fractional_shares() {
-        let args = crate::cli::BrokerTradeBuyArgs {
-            isin: Some("DE000HSBC123".to_string()),
-            amount: None,
-            shares: Some("1.5".to_string()),
-            order_type: crate::cli::BrokerTradeOrderType::Market,
-            limit_price: None,
-            stop_price: None,
-            venue: None,
-            confirm: None,
-            acknowledge_appropriateness_warning: false,
-            json: true,
-        };
+    fn fractional_buy_parsing_preserves_original_shares_for_confirmation_replay() {
+        let (_, quote, gate, _) = fractional_calculation_fixture(TradeSide::Buy, "1.234567");
+        for raw in ["1.234567", "+1.234567"] {
+            let mut args = crate::cli::BrokerTradeBuyArgs {
+                portfolio_id: None,
+                isin: Some("DE000HSBC123".to_string()),
+                amount: None,
+                shares: Some(raw.to_string()),
+                order_type: crate::cli::BrokerTradeOrderType::Market,
+                limit_price: None,
+                stop_price: None,
+                venue: Some("eix".to_string()),
+                confirm: None,
+                acknowledge_appropriateness_warning: false,
+                json: true,
+            };
 
-        let err = parse_phase1_intent_buy(&args).expect_err("fractional shares should fail");
-        assert!(err.to_string().contains("positive whole number"));
+            let (phase1, intent) = parse_phase1_buy(&args).expect("fractional shares should parse");
+            assert_eq!(phase1.shares.as_deref(), Some(raw));
+            args.confirm = Some("scb1_test".to_string());
+            let phase2 = parse_phase2_input_buy(&args).unwrap();
+            assert_phase2_matches_phase1_input(TradeSide::Buy, &phase2, &phase1).unwrap();
+            let replay_intent = build_phase2_intent(TradeSide::Buy, &phase2, &phase1).unwrap();
+            for intent in [intent, replay_intent] {
+                assert_eq!(intent.shares_str.as_deref(), Some("1.234567"));
+                let calculation = calculate_trade_quantities(&intent, &quote, &gate).unwrap();
+                assert_eq!(calculation.number_of_shares_str, "1.234567");
+            }
+            args.shares = Some("1.234568".to_string());
+            let changed = parse_phase2_input_buy(&args).unwrap();
+            assert!(
+                assert_phase2_matches_phase1_input(TradeSide::Buy, &changed, &phase1)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--shares does not match")
+            );
+        }
     }
 
     #[test]
     fn parse_phase1_intent_buy_rejects_zero_and_negative_shares() {
         for shares in ["0", "-1"] {
             let args = crate::cli::BrokerTradeBuyArgs {
+                portfolio_id: None,
                 isin: Some("DE000HSBC123".to_string()),
                 amount: None,
                 shares: Some(shares.to_string()),
@@ -6058,27 +6770,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_phase2_input_buy_rejects_fractional_shares() {
-        let args = crate::cli::BrokerTradeBuyArgs {
-            isin: Some("DE000HSBC123".to_string()),
-            amount: None,
-            shares: Some("1.5".to_string()),
-            order_type: crate::cli::BrokerTradeOrderType::Market,
-            limit_price: None,
-            stop_price: None,
-            venue: None,
-            confirm: Some("scb1_test".to_string()),
-            acknowledge_appropriateness_warning: false,
-            json: true,
-        };
-
-        let err = parse_phase2_input_buy(&args).expect_err("fractional shares should fail");
-        assert!(err.to_string().contains("positive whole number"));
-    }
-
-    #[test]
     fn assert_phase2_matches_phase1_rejects_buy_sizing_mode_mismatch() {
         let phase2 = Phase2Input {
+            portfolio_id: None,
             confirmation_id: "scb1_test".to_string(),
             acknowledge_appropriateness_warning: false,
             isin: "DE0007100000".to_string(),
@@ -6096,6 +6790,7 @@ mod tests {
             trailing_stop: None,
         };
         let phase1 = ConfirmationPhase1Input {
+            portfolio_id: None,
             side: ORDER_SIDE_BUY.to_string(),
             isin: "DE0007100000".to_string(),
             amount: Some("500".to_string()),
@@ -6117,6 +6812,7 @@ mod tests {
     fn stop_limit_replay_trims_prices_but_preserves_numeric_spelling() {
         for amount_buy in [true, false] {
             let args = |confirm| crate::cli::BrokerTradeBuyArgs {
+                portfolio_id: None,
                 isin: Some(" de0007100000 ".to_string()),
                 amount: amount_buy.then(|| " 1000.00 ".to_string()),
                 shares: (!amount_buy).then(|| " 09 ".to_string()),
@@ -6148,9 +6844,9 @@ mod tests {
     }
 
     #[test]
-    fn stop_limit_prices_and_type_bind_preview_and_submission_hashes() {
+    fn stop_limit_prices_and_type_bind_preview_checksum() {
         let hashes = |limit, stop, order_type| {
-            let checksum = checksum_for_payload(&intent_checksum_payload(IntentChecksumInput {
+            checksum_for_payload(&intent_checksum_payload(IntentChecksumInput {
                 env: crate::channel::current_env(),
                 account_id: "account-1",
                 portfolio_id: "portfolio-1",
@@ -6163,24 +6859,7 @@ mod tests {
                 stop_price: Some(stop),
                 venue_override: Some("XETR"),
                 trailing_stop: None,
-            }));
-            let submission = trade_intent_hash(TradeIntentHashInput {
-                env: crate::channel::current_env(),
-                account_id: "account-1",
-                portfolio_id: "portfolio-1",
-                side: "buy",
-                order_type,
-                isin: "DE0007100000",
-                amount: Some("1000"),
-                shares_input: None,
-                limit_price: Some(limit),
-                stop_price: Some(stop),
-                shares: "9",
-                estimated_order_volume: "945",
-                venue: "XETR",
-                trailing_stop: None,
-            });
-            (checksum, submission)
+            }))
         };
         let original = hashes("110", "105", "stop-limit");
         for changed in [
@@ -6189,8 +6868,7 @@ mod tests {
             hashes("110.00", "105", "stop-limit"),
             hashes("110", "105", "stop"),
         ] {
-            assert_ne!(original.0, changed.0);
-            assert_ne!(original.1, changed.1);
+            assert_ne!(original, changed);
         }
     }
 
@@ -6492,5 +7170,12 @@ mod tests {
             "Trade input invalid: field 'order_id' must be a non-empty string"
         );
     }
+    use crate::trade::round_estimated_order_volume_for_ex_ante;
     include!("trade_execution_trailing_tests.rs");
+    include!("broker/trade/numeric_flow_tests.rs");
+    include!("broker/trade/fractional_numeric_tests.rs");
+    mod submission_flow {
+        use super::*;
+        include!("broker/trade/submission/flow_tests.rs");
+    }
 }

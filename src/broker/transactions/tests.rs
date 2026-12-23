@@ -59,6 +59,92 @@ fn broker_transactions_variables_map_input() {
 }
 
 #[test]
+fn broker_transactions_type_filters_are_scoped_to_each_backend() {
+    for (transaction_type, supports_crypto) in [
+        ("BUY", true),
+        ("SELL", true),
+        ("SAVINGS_PLAN", true),
+        ("DEPOSIT", false),
+        ("WITHDRAWAL", false),
+        ("DISTRIBUTION", false),
+        ("FEE", false),
+        ("INTEREST", false),
+        ("TAX", false),
+        ("TAX_RETURN", false),
+        ("SWAP_IN", false),
+        ("SWAP_OUT", false),
+        ("TRANSFER_IN", true),
+        ("TRANSFER_OUT", true),
+        ("CURRENCY_SWITCH_BUY", true),
+        ("CURRENCY_SWITCH_SELL", true),
+        ("CASH_TRANSFER_IN", false),
+        ("CASH_TRANSFER_OUT", false),
+        ("POCKET_MONEY", false),
+        ("REINVESTMENT", false),
+        ("REINVESTMENT_DISTRIBUTION", false),
+        ("REINVESTMENT_POCKET_MONEY", false),
+    ] {
+        let mut normalized = unfiltered();
+        normalized.type_filter = Some(vec![transaction_type.to_string()]);
+        let variables =
+            broker_transactions_variables_from_normalized(&broker_input(false), &normalized);
+        assert_eq!(variables["brokerInput"]["type"], json!([transaction_type]));
+        assert_eq!(variables["includeSecurities"], true);
+        assert_eq!(
+            variables["includeCrypto"], supports_crypto,
+            "{transaction_type}"
+        );
+        assert_eq!(
+            variables["cryptoInput"]["type"],
+            if supports_crypto {
+                json!([transaction_type])
+            } else {
+                json!([])
+            },
+            "{transaction_type}"
+        );
+    }
+
+    let normalized = normalize_broker_transactions_query_input(
+        20,
+        None,
+        None,
+        &[
+            " distribution ".to_string(),
+            "buy".to_string(),
+            "reinvestmentDistribution".to_string(),
+            "BUY".to_string(),
+        ],
+        &[],
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("normalized");
+    let variables =
+        broker_transactions_variables_from_normalized(&broker_input(false), &normalized);
+    assert_eq!(
+        variables["brokerInput"]["type"],
+        json!(["BUY", "DISTRIBUTION", "REINVESTMENT_DISTRIBUTION"])
+    );
+    assert_eq!(variables["cryptoInput"]["type"], json!(["BUY"]));
+    assert_eq!(variables["includeCrypto"], true);
+    assert_eq!(
+        variables["cryptoInput"]["includeReinvestmentSubtypes"],
+        true
+    );
+
+    let variables =
+        broker_transactions_variables_from_normalized(&broker_input(false), &unfiltered());
+    assert_eq!(variables["brokerInput"]["type"], Value::Null);
+    assert_eq!(variables["cryptoInput"]["type"], Value::Null);
+    assert_eq!(variables["includeCrypto"], true);
+}
+
+#[test]
 fn broker_transactions_status_filters_are_scoped_to_each_backend() {
     for (statuses, expected_broker, expected_crypto, include_crypto) in [
         (vec![" created "], json!(["CREATED"]), json!([]), false),
@@ -306,7 +392,7 @@ fn project_broker_transactions_maps_variants_and_preserves_order() {
             "brokerPortfolio": {
                 "moreTransactions": {
                     "cursor": "next-cursor",
-                    "total": 3,
+                    "total": 7,
                     "transactions": [
                         {
                             "__typename": "BrokerCashTransactionSummary",
@@ -360,7 +446,7 @@ fn project_broker_transactions_maps_variants_and_preserves_order() {
     let projected =
         project_broker_transactions_response(&input, &response, &unfiltered()).expect("project");
     assert_eq!(projected["cursor"], "next-cursor");
-    assert_eq!(projected["total"], 3);
+    assert_eq!(projected["total"], 7);
     assert_eq!(projected["count"], 3);
     assert_eq!(projected["items"][0]["id"], "tx-1");
     assert_eq!(projected["items"][0]["cash_transaction_type"], "DEPOSIT");
@@ -382,7 +468,7 @@ fn project_broker_transactions_maps_crypto_activity_and_pagination() {
                 "crypto": {
                     "moreTransactions": {
                         "cursor": "crypto-next",
-                        "total": 2,
+                        "total": 5,
                         "transactions": [
                             {
                                 "__typename": "CryptoSecurityTransactionSummary",
@@ -422,7 +508,7 @@ fn project_broker_transactions_maps_crypto_activity_and_pagination() {
     let projected =
         project_broker_transactions_response(&input, &response, &unfiltered()).expect("project");
     assert_eq!(projected["crypto"]["cursor"], "crypto-next");
-    assert_eq!(projected["crypto"]["total"], 2);
+    assert_eq!(projected["crypto"]["total"], 5);
     assert_eq!(projected["crypto"]["count"], 2);
     assert_eq!(projected["crypto"]["items"][0]["ticker"], "BTC");
     assert_eq!(projected["crypto"]["items"][0]["transaction_type"], "BUY");
@@ -535,5 +621,55 @@ fn malformed_portfolio_never_becomes_an_empty_history() {
                 .expect_err("invalid portfolio must fail before empty-stream defaults");
             assert!(error.to_string().starts_with("Broker response invalid:"));
         }
+    }
+}
+
+#[test]
+fn transaction_time_ranges_compare_instants_before_epoch_truncation() {
+    let normalize = |from, to| {
+        normalize_broker_transactions_query_input(
+            20,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            Some(from),
+            Some(to),
+            None,
+            None,
+            false,
+        )
+    };
+    let normalized =
+        normalize(" 1970-01-01T01:30:00.1+01:30 ", "1970-01-01t00:00:00.100z").unwrap();
+    let variables =
+        broker_transactions_variables_from_normalized(&broker_input(false), &normalized);
+    assert_eq!(variables["brokerInput"]["fromTime"], 0);
+    assert_eq!(variables["cryptoInput"]["toTime"], 0);
+    assert!(
+        normalize("1970-01-01T00:00:00.100001Z", "1970-01-01T00:00:00.1Z")
+            .unwrap_err()
+            .to_string()
+            .contains("before or equal")
+    );
+    let normalized =
+        normalize("1969-12-31T23:59:59.999999999Z", "2016-12-31T23:59:60.25Z").unwrap();
+    let variables =
+        broker_transactions_variables_from_normalized(&broker_input(false), &normalized);
+    assert_eq!(variables["brokerInput"]["fromTime"], -1);
+    assert_eq!(variables["brokerInput"]["toTime"], 1_483_228_799_i64);
+    for raw in [
+        "2024-01-01X00:00:00Z",
+        "2024-02-30T00:00:00Z",
+        "2024-01-01T00:00:00",
+        "2024-01-01T00:00:00+24:00",
+    ] {
+        assert!(
+            normalize(raw, "2025-01-01T00:00:00Z")
+                .unwrap_err()
+                .to_string()
+                .contains("field 'from_time' must be an ISO-8601 timestamp with timezone")
+        );
     }
 }

@@ -172,7 +172,7 @@ fn build_platform_store() -> Result<Arc<CredentialStore>> {
 #[cfg(test)]
 pub(crate) struct TestStoreFactoryGuard {
     previous_factory: StoreFactory,
-    _lock: std::sync::MutexGuard<'static, ()>,
+    _lock: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 #[cfg(test)]
@@ -208,7 +208,7 @@ pub(crate) fn override_store_factory_for_tests(factory: StoreFactory) -> TestSto
     reset_init_state_for_tests();
     TestStoreFactoryGuard {
         previous_factory,
-        _lock: lock,
+        _lock: Some(lock),
     }
 }
 
@@ -380,41 +380,30 @@ mod tests {
 
     #[test]
     fn drop_restores_factory_after_poisoned_mutex() {
-        let lock = crate::lock_test_env();
+        // Keep serialization and cleanup active while checking the inner guard's drop.
+        let _outer_guard = override_store_factory_for_tests(mock_store_factory);
+        let guard = TestStoreFactoryGuard {
+            previous_factory: mock_store_factory,
+            _lock: None,
+        };
 
-        let _ = std::panic::catch_unwind(|| {
-            let _guard = store_factory().lock().expect("factory lock");
+        let poisoned = std::panic::catch_unwind(|| {
+            let mut factory = store_factory()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *factory = failing_store_factory;
             panic!("poison factory");
         });
+        assert!(poisoned.is_err());
+        assert!(store_factory().is_poisoned());
 
-        let previous_factory = match store_factory().lock() {
-            Ok(mut guard) => {
-                let previous = *guard;
-                *guard = counting_failing_store_factory;
-                previous
-            }
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                let previous = *guard;
-                *guard = counting_failing_store_factory;
-                previous
-            }
-        };
+        let err = entry("service", "user").expect_err("temporary factory should fail");
+        assert!(matches!(err, Error::NoStorageAccess(_)));
 
-        let guard = TestStoreFactoryGuard {
-            previous_factory,
-            _lock: lock,
-        };
         drop(guard);
 
-        let factory = match store_factory().lock() {
-            Ok(guard) => *guard,
-            Err(poisoned) => *poisoned.into_inner(),
-        };
-
-        assert!(std::ptr::fn_addr_eq(
-            factory,
-            build_platform_store as StoreFactory
-        ));
+        let entry = entry("service", "user").expect("mock factory should be restored");
+        entry.set_password("secret").expect("set");
+        assert_eq!(entry.get_password().expect("get"), "secret");
     }
 }

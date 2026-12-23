@@ -89,7 +89,9 @@ sc --help
 
 ### Build from source
 
-Build with a Rust toolchain:
+Build with rustup-managed Cargo from the repository root. The supported Rust
+baseline is 1.100; `rust-toolchain.toml` pins the compiler patch. Older compiler
+lines are unsupported:
 
 ```bash
 cargo build --locked --release --bin sc
@@ -126,8 +128,10 @@ permissions. See [Local read-only mode](public-docs/configuration.md#local-read-
 Once the rotated refresh token has been saved locally, temporary issuer
 verification failures or failures saving the final verified session can be
 retried. In `--json` mode these are reported as
-`refresh_retryable` with exit code `30`. Retry the same command. A response
-whose token fails local signature or claim validation still requires `sc login`.
+`refresh_retryable` with exit code `30`. For trade submissions, follow the
+[recovery checks](public-docs/commands.md#recovering-from-a-failed-submission)
+before retrying. A token that fails local signature or claim validation requires
+`sc login`.
 
 ## Common commands
 
@@ -188,6 +192,13 @@ sc broker trade buy --isin US0378331005 --amount 500 --order-type market \
 Supported order types are `market`, `limit`, `stop`, and `stop-limit`.
 Stop-limit orders require both `--stop-price` and `--limit-price`. See the
 [trading examples](public-docs/commands.md#trading).
+
+Eligible EIX instruments and portfolios support fractional share quantities.
+Enter up to six meaningful decimal places, with a minimum quantity of 0.000001.
+Costs and submission use the exact quantity without rounding; repeat the original
+inputs when confirming. Amount-based buys still use whole shares. Fractional BUY
+minimum order values still apply.
+See [fractional trading](public-docs/commands.md#trading).
 
 Trade confirmation IDs expire after 15 minutes. If the preview requires an
 appropriateness-warning acknowledgement, review and acknowledge it before submission.

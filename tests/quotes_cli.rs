@@ -10,10 +10,13 @@ fn command(dir: &std::path::Path) -> Command {
 #[test]
 fn quotes_help_and_capabilities_describe_batch_lookup() {
     let dir = tempfile::tempdir().unwrap();
-    command(dir.path())
+    let help = command(dir.path())
         .args(["quotes", "--help"])
         .assert()
         .success();
+    let help = String::from_utf8_lossy(&help.get_output().stdout);
+    assert!(help.contains("--quote-source"));
+    assert!(help.contains("default: consolidated"));
     let output = command(dir.path())
         .args(["capabilities", "--json"])
         .assert()
@@ -29,7 +32,12 @@ fn quotes_help_and_capabilities_describe_batch_lookup() {
         envelope["data"]["command_metadata"]["quotes"],
         json!({
             "requires_login": true, "requires_portfolio": false, "max_isins": 100,
-            "result_collection": true, "source": "CONSOLIDATED",
+            "result_collection": true,
+            "quote_source": {
+                "flag": "--quote-source", "scope": "batch", "case_insensitive": true,
+                "default": "CONSOLIDATED", "values": ["CONSOLIDATED", "MUNC", "SEIX", "XVES"],
+                "aliases": {"gettex": "MUNC", "eix": "SEIX", "vestima": "XVES"}
+            },
             "item_statuses": ["ok", "not_found", "quote_unavailable"]
         })
     );
@@ -46,6 +54,14 @@ fn quotes_errors_preserve_attribution_and_validate_before_configuration() {
         vec!["quotes", "--isin", "ZZ1000000006,", "--json"],
         vec!["quotes", "--isin", ",ZZ1000000006", "--json"],
         vec!["quotes", "--isin", "ZZ1000000006", "--unknown", "--json"],
+        vec![
+            "quotes",
+            "--isin",
+            "ZZ1000000006",
+            "--quote-source",
+            "XETR",
+            "--json",
+        ],
         vec!["quotes", "--json", "--isin"],
     ] {
         let output = command(dir.path()).args(args).assert().code(10);

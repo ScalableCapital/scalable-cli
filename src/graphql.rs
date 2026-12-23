@@ -9,7 +9,8 @@ use serde_json::{Value, json, value::RawValue};
 use crate::platform::dpop::{DpopKeyMaterial, DpopRuntimeOptions, session_key_relogin_message};
 use crate::session::SessionMode;
 use crate::transport_security::{
-    RUNTIME_HTTP_TIMEOUT, build_blocking_client_https_only_with_timeout, validate_https_url,
+    RUNTIME_HTTP_TIMEOUT, build_blocking_client_https_only_with_timeout, reject_redirect,
+    validate_https_url,
 };
 
 const GRAPHQL_HTTP_TIMEOUT: Duration = RUNTIME_HTTP_TIMEOUT;
@@ -41,6 +42,42 @@ struct GraphqlResponse {
     data: Option<Box<RawValue>>,
     errors: Option<Value>,
 }
+
+/// Partial data remains an error; the feature may recognize an acknowledgement
+/// before deciding whether an authentication retry is safe. Never display data.
+pub(crate) struct GraphqlPartialData {
+    pub(crate) data: Box<RawValue>,
+    message: String,
+}
+
+impl std::fmt::Debug for GraphqlPartialData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GraphqlPartialData")
+            .field("message", &self.message)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Display for GraphqlPartialData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GraphqlPartialData {}
+
+/// A structured server failure from a read. Root classifies this only after
+/// existing security, recovery and domain outcomes have had precedence.
+#[derive(Debug)]
+pub(crate) struct GraphqlReadServerError(String);
+
+impl std::fmt::Display for GraphqlReadServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GraphqlReadServerError {}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GraphqlAccessContext {
@@ -211,6 +248,70 @@ fn execute_graphql_with_headers_with_retry_policy<T: Serialize, R: DeserializeOw
     dpop: &GraphqlDpopContext,
     retry_dpop_nonce: bool,
 ) -> Result<R> {
+    let (_, response) = send_graphql(
+        endpoint,
+        token,
+        query,
+        variables,
+        operation_name,
+        access_context,
+        headers,
+        dpop,
+        retry_dpop_nonce,
+    )?;
+    decode_graphql_data(response, operation_name, query)
+}
+
+/// Opt-in for reads with independently nullable fields. The caller must
+/// recognize every error and verify the corresponding nulls before recovery.
+/// Otherwise, use the same error handling as any other GraphQL operation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_graphql_partial_read<T: Serialize>(
+    endpoint: &str,
+    token: &str,
+    query: &str,
+    variables: &T,
+    operation_name: &str,
+    access_context: GraphqlAccessContext,
+    dpop_options: &DpopRuntimeOptions,
+    recover: impl FnOnce(&RawValue, &Value) -> Option<Vec<String>>,
+) -> Result<(Box<RawValue>, Vec<String>)> {
+    let dpop = GraphqlDpopContext::from_runtime_options(dpop_options)?;
+    let (status, response) = send_graphql(
+        endpoint,
+        token,
+        query,
+        variables,
+        Some(operation_name),
+        access_context,
+        &[],
+        &dpop,
+        true,
+    )?;
+    if status == reqwest::StatusCode::OK
+        && let (Some(data), Some(errors)) = (&response.data, &response.errors)
+        && let Some(warnings) = recover(data, errors)
+    {
+        return Ok((response.data.expect("checked above"), warnings));
+    }
+    Ok((
+        decode_graphql_data(response, Some(operation_name), query)?,
+        Vec::new(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_graphql<T: Serialize>(
+    endpoint: &str,
+    token: &str,
+    query: &str,
+    variables: &T,
+    operation_name: Option<&str>,
+    access_context: GraphqlAccessContext,
+    headers: &[(&str, &str)],
+    dpop: &GraphqlDpopContext,
+    retry_dpop_nonce: bool,
+) -> Result<(reqwest::StatusCode, GraphqlResponse)> {
     enforce_graphql_access_policy(query, operation_name, access_context)?;
     let validated_endpoint = validate_https_url(endpoint, "graphql_url")
         .with_context(|| format!("Invalid GraphQL endpoint URL: {endpoint}"))?
@@ -241,6 +342,7 @@ fn execute_graphql_with_headers_with_retry_policy<T: Serialize, R: DeserializeOw
         }
 
         let response = request.send().context("Failed to call GraphQL endpoint")?;
+        reject_redirect(response.status(), "GraphQL")?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -274,11 +376,12 @@ fn execute_graphql_with_headers_with_retry_policy<T: Serialize, R: DeserializeOw
             bail!("{message}");
         }
 
+        let status = response.status();
         let parsed = response
             .json::<GraphqlResponse>()
             .context("Failed to parse GraphQL JSON response")?;
 
-        return decode_graphql_data(parsed, operation_name);
+        return Ok((status, parsed));
     }
 
     unreachable!("GraphQL retry loop should always return");
@@ -287,12 +390,31 @@ fn execute_graphql_with_headers_with_retry_policy<T: Serialize, R: DeserializeOw
 fn decode_graphql_data<R: DeserializeOwned>(
     response: GraphqlResponse,
     operation_name: Option<&str>,
+    query: &str,
 ) -> Result<R> {
     if let Some(errors) = response.errors {
-        bail!(
-            "{}",
-            graphql_application_error_message(operation_name, &errors)
-        );
+        let message = graphql_application_error_message(operation_name, &errors);
+        let query = query.trim_start();
+        let is_read = query.starts_with("query") || query.starts_with('{');
+        let codes = errors
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|error| error.get("extensions")?.get("code")?.as_str())
+            .collect::<Vec<_>>();
+        if is_read
+            && message.starts_with("GraphQL returned errors")
+            && codes.contains(&"INTERNAL_SERVER_ERROR")
+            && !codes
+                .iter()
+                .any(|code| matches!(*code, "UNAUTHENTICATED" | "FORBIDDEN"))
+        {
+            return Err(GraphqlReadServerError(message).into());
+        }
+        return Err(match response.data {
+            Some(data) => GraphqlPartialData { data, message }.into(),
+            None => anyhow::anyhow!(message),
+        });
     }
     let data = response.data.context("GraphQL response missing data")?;
     serde_json::from_str(data.get()).context("Failed to parse GraphQL JSON response data")
@@ -732,6 +854,7 @@ mod tests {
     use super::*;
     use crate::config::DpopKeyBackend;
     use crate::platform::dpop::DpopKeyMaterial;
+    use crate::transport_security::tests::redirect_response;
     use mockito::Matcher;
     use mockito::Matcher::PartialJson;
     use mockito::Server;
@@ -777,6 +900,99 @@ mod tests {
     }
 
     #[test]
+    fn graphql_rejects_redirects_without_forwarding_or_nonce_retry() {
+        for retry_nonce in [true, false] {
+            for (status, method) in [(302, "GET"), (307, "POST"), (308, "POST"), (304, "GET")] {
+                let mut origin = Server::new();
+                let mut target = Server::new();
+                let unexpected = target.mock(method, Matcher::Any).expect(0).create();
+                let redirect = redirect_response(
+                    origin
+                        .mock("POST", "/graphql")
+                        .match_header("authorization", "DPoP synthetic-access-token")
+                        .match_header("dpop", Matcher::Regex(".+".to_string())),
+                    &target,
+                    status,
+                )
+                .create();
+                let dpop = GraphqlDpopContext::with_key_material_for_tests(
+                    DpopKeyMaterial::from_private_scalar_bytes([3; 32]).expect("key"),
+                );
+                let result: Result<Value> = execute_graphql_with_headers_with_retry_policy(
+                    &format!("{}/graphql", origin.url()),
+                    "synthetic-access-token",
+                    "query Example { viewer { id } }",
+                    &json!({"secret": "synthetic-body-secret"}),
+                    Some("Example"),
+                    GraphqlAccessContext::default(),
+                    &[],
+                    &dpop,
+                    retry_nonce,
+                );
+                let message = result.expect_err("redirect must fail GraphQL").to_string();
+                assert!(message.contains("GraphQL"), "{message}");
+                assert!(message.contains("redirect"), "{message}");
+                assert!(message.contains(&status.to_string()), "{message}");
+                assert!(message.contains("HTTPS"), "{message}");
+                assert!(!message.contains("synthetic-"), "{message}");
+                redirect.assert();
+                unexpected.assert();
+            }
+        }
+    }
+
+    #[test]
+    fn partial_data_is_retained_as_a_sanitized_error_until_a_feature_accepts_it() {
+        for (query, operation, code) in [
+            ("mutation Write { write }", "Write", "INTERNAL_SERVER_ERROR"),
+            ("mutation Write { write }", "Write", "UNAUTHENTICATED"),
+            ("query Read { read }", "Read", "FORBIDDEN"),
+            ("query Read { read }", "Read", "UNEXPECTED"),
+        ] {
+            let errors =
+                json!([{"message": "sensitive backend detail", "extensions": {"code": code}}]);
+            let response: GraphqlResponse = serde_json::from_value(json!({
+                "data": {"write": {"id": "sensitive-order-id"}},
+                "errors": errors,
+            }))
+            .unwrap();
+            let error = decode_graphql_data::<Value>(response, Some(operation), query).unwrap_err();
+            let data = error.downcast_ref::<GraphqlPartialData>().unwrap();
+            assert!(data.data.get().contains("sensitive-order-id"));
+            assert!(error.to_string().contains(code));
+            for rendered in [
+                format!("{error:#}"),
+                format!("{error:?}"),
+                format!("{data:?}"),
+            ] {
+                assert!(!rendered.contains("sensitive"), "{rendered}");
+            }
+            let original = decode_graphql_data::<Value>(
+                GraphqlResponse {
+                    data: None,
+                    errors: Some(errors),
+                },
+                Some(operation),
+                query,
+            )
+            .unwrap_err();
+            assert_eq!(format!("{error:#}"), format!("{original:#}"));
+            assert_eq!(
+                crate::machine::human_error_message(&error),
+                crate::machine::human_error_message(&original)
+            );
+            assert_eq!(
+                crate::machine::user_error_message(&error),
+                crate::machine::user_error_message(&original)
+            );
+            assert_eq!(
+                crate::machine::classify_error(&error),
+                crate::machine::classify_error(&original)
+            );
+        }
+    }
+
+    #[test]
     fn execute_graphql_typed_preserves_raw_numeric_tokens() {
         let _lock = crate::lock_test_env();
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -807,16 +1023,151 @@ mod tests {
         mock.assert();
     }
 
+    fn application_failure(query: &str, operation: &str, codes: &[&str]) -> anyhow::Error {
+        let response: GraphqlResponse = serde_json::from_value(json!({
+            "data": {"partial": true},
+            "errors": codes.iter().map(|code| json!({"extensions": {"code": code}})).collect::<Vec<_>>()
+        })).unwrap();
+        decode_graphql_data::<Value>(response, Some(operation), query).unwrap_err()
+    }
+
     #[test]
-    fn decode_graphql_data_preserves_default_value_number_and_checksum_behavior() {
+    fn read_server_errors_keep_more_specific_classifications() {
+        let read_error = || application_failure("query Q { ok }", "Q", &["INTERNAL_SERVER_ERROR"]);
+        for (context, code, exit) in [
+            (
+                "REFRESH_RETRYABLE: session preserved",
+                "refresh_retryable",
+                30,
+            ),
+            (
+                "REFRESH_RELOGIN_REQUIRED: login required",
+                "refresh_relogin_required",
+                20,
+            ),
+            ("RATE_LIMITED: retry later", "rate_limited", 30),
+            ("GraphQL HTTP error 403", "backend_http_error", 30),
+            (
+                "Broker input invalid: invalid isin",
+                "broker_input_invalid",
+                10,
+            ),
+            (
+                "ORDER_SUBMISSION_FAILED: inspect transactions",
+                "order_submission_failed",
+                30,
+            ),
+            (
+                "SAVINGS_PLAN_SUBMISSION_UNKNOWN: inspect plans",
+                "savings_plan_submission_unknown",
+                30,
+            ),
+            (
+                "SAVINGS_PLAN_SUBMISSION_FAILED: rejected",
+                "savings_plan_submission_failed",
+                30,
+            ),
+        ] {
+            let classified = crate::machine::classify_error(&read_error().context(context));
+            assert_eq!(
+                (classified.code, classified.exit_code),
+                (code, exit),
+                "{context}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_server_error_keeps_human_recovery_through_legacy_adapter() {
+        let error = application_failure("query Q { ok }", "Q", &["INTERNAL_SERVER_ERROR"]);
+        let error = crate::machine::preserve_legacy_human_error(error);
+        assert_eq!(crate::machine::print_human_error(&error), 30);
+        assert_eq!(
+            crate::machine::human_error_message(&error),
+            "GraphQL returned errors for Q (code: INTERNAL_SERVER_ERROR)"
+        );
+        assert_eq!(
+            crate::machine::classify_error(&error).hints,
+            ["The backend could not complete the read. Retry later."]
+        );
+    }
+
+    #[test]
+    fn only_structured_read_server_errors_get_backend_classification() {
+        for (query, codes, expected, exit) in [
+            (
+                "query Q { ok }",
+                vec!["INTERNAL_SERVER_ERROR"],
+                "backend_graphql_error",
+                30,
+            ),
+            (
+                "{ ok }",
+                vec!["INTERNAL_SERVER_ERROR"],
+                "backend_graphql_error",
+                30,
+            ),
+            (
+                "query Q { ok }",
+                vec!["UNKNOWN", "INTERNAL_SERVER_ERROR"],
+                "backend_graphql_error",
+                30,
+            ),
+            (
+                "query Q { ok }",
+                vec!["BAD_USER_INPUT"],
+                "internal_error",
+                1,
+            ),
+            ("query Q { ok }", vec!["FORBIDDEN"], "internal_error", 1),
+            (
+                "query Q { ok }",
+                vec!["INTERNAL_SERVER_ERROR", "FORBIDDEN"],
+                "internal_error",
+                1,
+            ),
+            (
+                "query Q { ok }",
+                vec!["UNAUTHENTICATED", "INTERNAL_SERVER_ERROR"],
+                "internal_error",
+                1,
+            ),
+            (
+                "mutation M { write }",
+                vec!["INTERNAL_SERVER_ERROR"],
+                "internal_error",
+                1,
+            ),
+        ] {
+            let error = application_failure(query, "Q", &codes);
+            let classified = crate::machine::classify_error(&error);
+            assert_eq!(
+                (classified.code, classified.exit_code),
+                (expected, exit),
+                "{query}: {codes:?}"
+            );
+        }
+        let error = anyhow::anyhow!("GraphQL returned errors for Q (code: INTERNAL_SERVER_ERROR)");
+        assert_eq!(
+            crate::machine::classify_error(&error).code,
+            "internal_error",
+            "unstructured text must not claim a structured read failure"
+        );
+    }
+
+    #[test]
+    fn decode_graphql_data_preserves_exact_value_numbers_and_checksums() {
         let response =
             serde_json::from_str(r#"{"data":{"day_of_month":1,"amount":1.2e-1,"quantity":1.0}}"#)
                 .expect("graphql envelope");
-        let result: Value = decode_graphql_data(response, None).expect("graphql data");
-        let expected = json!({"day_of_month": 1, "amount": 0.12, "quantity": 1.0});
+        let result: Value =
+            decode_graphql_data(response, None, "query Q { ok }").expect("graphql data");
+        let expected: Value =
+            serde_json::from_str(r#"{"day_of_month":1,"amount":1.2e-1,"quantity":1.0}"#)
+                .expect("exact graphql data");
 
         assert_eq!(result["day_of_month"].to_string(), "1");
-        assert_eq!(result["amount"].to_string(), "0.12");
+        assert_eq!(result["amount"].to_string(), "1.2e-1");
         assert_eq!(result, expected);
         assert_eq!(
             crate::payload_fingerprint::checksum_for_payload(&result),
@@ -830,7 +1181,7 @@ mod tests {
             r#"{"data":{"unexpected":"shape"},"errors":[{"extensions":{"code":"UNAUTHENTICATED"}}]}"#,
         )
         .expect("graphql envelope");
-        let err = decode_graphql_data::<u64>(response, Some("Prices"))
+        let err = decode_graphql_data::<u64>(response, Some("Prices"), "query Prices { ok }")
             .expect_err("graphql errors take precedence over invalid typed data");
 
         assert_eq!(
@@ -843,7 +1194,7 @@ mod tests {
     fn decode_graphql_data_rejects_null_or_missing_data() {
         for body in [r#"{"data":null}"#, "{}"] {
             let response = serde_json::from_str(body).expect("graphql envelope");
-            let err = decode_graphql_data::<Value>(response, None)
+            let err = decode_graphql_data::<Value>(response, None, "query Q { ok }")
                 .expect_err("graphql data must be present");
 
             assert_eq!(err.to_string(), "GraphQL response missing data");

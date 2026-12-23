@@ -1,4 +1,5 @@
-use crate::broker::trade::SellQuantity;
+use crate::broker::trade::numeric::TradeDecimal;
+use crate::broker::trade::{SellQuantity, ValidationFailure};
 use crate::platform::EXECUTABLE_NAME;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,13 @@ query getTradingTradability($personId: ID!, $isin: ID!, $portfolioId: ID!) {
       }
       security(isin: $isin) {
         id
+        featuresByVenue {
+          venue
+          features {
+            isFractionalTradingEligible
+            minBuySingleOrderAmount
+          }
+        }
         requiredSuitability {
           suitabilityType
           actionWhenUnsuitable
@@ -304,6 +312,7 @@ fn required_positive_decimal(value: f64, field: &str) -> Result<f64> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NumberOfShares {
     Decimal(f64),
+    Exact(TradeDecimal),
     Whole(u64),
 }
 
@@ -311,12 +320,19 @@ impl NumberOfShares {
     pub fn as_f64(self) -> f64 {
         match self {
             Self::Decimal(value) => value,
+            Self::Exact(value) => value.as_f64(),
             Self::Whole(value) => value as f64,
         }
     }
 
     fn to_json_value(self, field: &str) -> Result<Value> {
         match self {
+            Self::Exact(value) => {
+                if value.is_zero() {
+                    bail!("Trade input invalid: field '{}' must be positive", field);
+                }
+                value.to_json()
+            }
             Self::Decimal(value) => {
                 serde_json::to_value(required_positive_decimal(value, field)?).map_err(Into::into)
             }
@@ -343,6 +359,39 @@ pub struct TradeTradabilityGate {
     pub selected_venue_unavailability_reason: Option<String>,
     pub selected_venue_sellable: Option<SellQuantity>,
     pub partial_fractional_enabled: Option<bool>,
+    pub fractional: FractionalTradingGate,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FractionalTradingGate {
+    pub instrument_eligible: bool,
+    pub min_buy_amount: Option<TradeDecimal>,
+}
+
+fn parse_fractional_trading_gate(response: &Value, venue: &str) -> FractionalTradingGate {
+    let portfolio = response.pointer("/account/brokerPortfolio");
+    let entries = portfolio
+        .and_then(|v| v.pointer("/security/featuresByVenue"))
+        .and_then(Value::as_array);
+    let matching: Vec<_> = entries
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("venue").and_then(Value::as_str) == Some(venue))
+        .collect();
+    // Ambiguous or missing resolved eligibility must never enable a new order path.
+    let features = (matching.len() == 1)
+        .then(|| matching[0].get("features"))
+        .flatten();
+    FractionalTradingGate {
+        instrument_eligible: features
+            .and_then(|v| v.get("isFractionalTradingEligible"))
+            .and_then(Value::as_bool)
+            == Some(true),
+        min_buy_amount: features
+            .and_then(|v| v.get("minBuySingleOrderAmount"))
+            .and_then(|v| TradeDecimal::from_json(v).ok())
+            .filter(|v| !v.is_zero()),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -628,10 +677,14 @@ pub fn parse_tradability_gate(
         {
             override_venue.to_string()
         } else {
-            return Err(anyhow!(
-                "Trade input invalid: venue '{}' not available for this security",
-                override_venue
-            ));
+            return Err(ValidationFailure::new(
+                format!(
+                    "Trade input invalid: venue '{}' not available for this security",
+                    override_venue
+                ),
+                "The selected venue is unavailable for this trade",
+            )
+            .into());
         }
     } else if let Some(primary_venue) = tradability
         .get("primaryVenue")
@@ -646,7 +699,12 @@ pub fn parse_tradability_gate(
             .filter_map(|item| item.get("venue").and_then(Value::as_str))
             .find(|value| !value.is_empty())
             .map(ToString::to_string)
-            .ok_or_else(|| anyhow!("Trade response invalid: no tradable venue available"))?
+            .ok_or_else(|| {
+                ValidationFailure::new(
+                    "Trade response invalid: no tradable venue available",
+                    "No trading venue is available for this trade",
+                )
+            })?
     };
 
     let selected_venue_entry = venues
@@ -700,6 +758,7 @@ pub fn parse_tradability_gate(
         None
     };
 
+    let fractional = parse_fractional_trading_gate(response, &selected_venue);
     Ok(TradeTradabilityGate {
         status,
         tradable,
@@ -708,6 +767,7 @@ pub fn parse_tradability_gate(
         selected_venue_status,
         selected_venue_unavailability_reason,
         selected_venue_sellable,
+        fractional,
         partial_fractional_enabled: response
             .pointer("/account/brokerPortfolio/featureFlags/fractionalOrderQuantity")
             .and_then(Value::as_bool),
@@ -1474,7 +1534,7 @@ pub fn parse_place_order_result(response: &Value) -> Result<PlaceOrderResult> {
     let order_id = order_data
         .get("orderId")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| anyhow!("Trade response invalid: missing order id"))?
         .to_string();
 
@@ -1547,20 +1607,26 @@ pub struct SingleExAnteFields<'a> {
     pub isin: &'a str,
     pub side: TradeSide,
     pub estimated_order_volume: f64,
+    pub estimated_order_volume_exact: Option<TradeDecimal>,
     pub number_of_shares: NumberOfShares,
     pub venue: &'a str,
     pub is_whole_position_sold: bool,
 }
 
 pub fn trade_single_ex_ante_variables(fields: SingleExAnteFields<'_>) -> Result<Value> {
+    let estimated_order_volume = match fields.estimated_order_volume_exact {
+        Some(value) if !value.is_zero() => value.to_json()?,
+        Some(_) => bail!("Trade input invalid: estimated_order_volume must be positive"),
+        None => json!(round_estimated_order_volume_for_ex_ante(
+            required_positive_decimal(fields.estimated_order_volume, "estimated_order_volume")?
+        )),
+    };
     Ok(json!({
         "personId": required_non_empty(fields.person_id, "person_id")?,
         "portfolioId": required_non_empty(fields.portfolio_id, "portfolio_id")?,
         "isin": required_non_empty(fields.isin, "isin")?,
         "side": fields.side.as_graphql(),
-        "estimatedOrderVolume": round_estimated_order_volume_for_ex_ante(
-            required_positive_decimal(fields.estimated_order_volume, "estimated_order_volume")?
-        ),
+        "estimatedOrderVolume": estimated_order_volume,
         "numberOfShares": fields.number_of_shares.to_json_value("number_of_shares")?,
         "venue": required_non_empty(fields.venue, "venue")?,
         "isWholePositionSold": fields.is_whole_position_sold,
@@ -1614,14 +1680,9 @@ impl TrailingStop {
                 "Trade input invalid: trailing distance must be a positive decimal with at most 10 fractional digits"
             );
         }
-        let value = raw
-            .parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite() && *n > 0.0)
-            .ok_or_else(|| {
-                anyhow!("Trade input invalid: trailing distance must be a positive decimal")
-            })?;
-        let canonical = value.to_string();
+        let canonical =
+            crate::broker::trade::numeric::Decimal::parse(raw, 10, "trailing distance")?
+                .to_string();
         Ok(Some(if percentage {
             Self::Percentage(canonical)
         } else {
@@ -1657,32 +1718,22 @@ impl TrailingStop {
         }
     }
 
+    pub(crate) fn validate_distance(&self, bid: f64) -> Result<()> {
+        use crate::broker::trade::numeric::Decimal;
+        Decimal::parse(self.offset_str(), 10, "trailing distance")?.validate_trailing_distance(
+            Decimal::from_f64(bid, 10, "bidPrice")?,
+            matches!(self, Self::Percentage(_)),
+        )
+    }
+
     pub(crate) fn initial_stop(&self, bid: f64) -> Result<f64> {
-        let offset = self.offset()?;
-        let fraction = match self {
-            Self::Amount(_) => offset / bid,
-            Self::Percentage(_) => offset / 100.0,
-        };
-        let fraction_rounding_tolerance = 2.0 * f64::EPSILON * 0.005;
-        if !bid.is_finite()
-            || bid <= 0.0
-            || !(0.005 - fraction_rounding_tolerance..=1.0).contains(&fraction)
-        {
-            bail!(
-                "Trade input invalid: trailing distance must be between 0.5% and 100% of the positive bid price"
-            );
-        }
-        let distance = match self {
-            Self::Amount(_) => offset,
-            Self::Percentage(_) => (offset / 100.0) * bid,
-        };
-        let stop = bid - distance;
-        if !stop.is_finite() || stop <= 0.0 || stop >= bid {
-            bail!(
-                "Trade input invalid: trailing distance must produce a positive stop below the bid price"
-            );
-        }
-        Ok(stop)
+        use crate::broker::trade::numeric::Decimal;
+        Ok(Decimal::parse(self.offset_str(), 10, "trailing distance")?
+            .trailing_stop(
+                Decimal::from_f64(bid, 10, "bidPrice")?,
+                matches!(self, Self::Percentage(_)),
+            )?
+            .as_f64())
     }
 
     pub(crate) fn wire(&self) -> Result<Value> {
@@ -1769,30 +1820,6 @@ pub fn trade_place_order_variables(fields: PlaceOrderFields<'_>) -> Result<Value
         "isBuy": fields.side.is_buy(),
         "input": input,
     }))
-}
-
-pub fn market_buy_shares_from_amount(
-    amount: f64,
-    price: f64,
-    force_one_share_if_amount_positive: bool,
-) -> u64 {
-    if !amount.is_finite() || !price.is_finite() || amount <= 0.0 || price <= 0.0 {
-        return 0;
-    }
-
-    let floored = (amount / price).floor();
-    if floored >= 1.0 {
-        if floored >= u64::MAX as f64 {
-            return u64::MAX;
-        }
-        return floored as u64;
-    }
-
-    if force_one_share_if_amount_positive {
-        1
-    } else {
-        0
-    }
 }
 
 pub fn trade_side_quote_price(
@@ -1906,24 +1933,6 @@ pub fn round_estimated_order_volume_for_ex_ante(value: f64) -> f64 {
 mod tests {
     use super::*;
     use graphql_parser::query::parse_query;
-
-    #[test]
-    fn market_buy_shares_rounds_down() {
-        assert_eq!(market_buy_shares_from_amount(100.0, 11.0, false), 9);
-        assert_eq!(market_buy_shares_from_amount(20.0, 21.0, false), 0);
-    }
-
-    #[test]
-    fn market_buy_shares_supports_partial_buy_limit_fallback() {
-        assert_eq!(market_buy_shares_from_amount(5.0, 11.0, true), 1);
-    }
-
-    #[test]
-    fn market_buy_shares_rejects_invalid_inputs() {
-        assert_eq!(market_buy_shares_from_amount(0.0, 11.0, true), 0);
-        assert_eq!(market_buy_shares_from_amount(11.0, 0.0, true), 0);
-        assert_eq!(market_buy_shares_from_amount(f64::NAN, 11.0, true), 0);
-    }
 
     #[test]
     fn trade_side_quote_price_uses_ask_for_buy_and_bid_for_sell() {
@@ -2498,6 +2507,7 @@ mod tests {
             isin: "US0378331005",
             side: TradeSide::Sell,
             estimated_order_volume: 123.45678,
+            estimated_order_volume_exact: None,
             number_of_shares: NumberOfShares::Decimal(2.5),
             venue: "MUNC",
             is_whole_position_sold: true,
@@ -2514,6 +2524,28 @@ mod tests {
     }
 
     #[test]
+    fn trade_single_ex_ante_variables_preserve_tiny_positive_volume_and_reject_zero() {
+        for volume in ["0.00001", "0.000000001", "0"] {
+            let result = trade_single_ex_ante_variables(SingleExAnteFields {
+                person_id: "person-1",
+                portfolio_id: "portfolio-1",
+                isin: "US0378331005",
+                side: TradeSide::Sell,
+                estimated_order_volume: 0.0,
+                estimated_order_volume_exact: Some(TradeDecimal::parse(volume).unwrap()),
+                number_of_shares: NumberOfShares::Exact(TradeDecimal::parse("0.000001").unwrap()),
+                venue: "SEIX",
+                is_whole_position_sold: false,
+            });
+            if volume == "0" {
+                assert!(result.unwrap_err().to_string().contains("must be positive"));
+            } else {
+                assert_eq!(result.unwrap()["estimatedOrderVolume"].to_string(), volume);
+            }
+        }
+    }
+
+    #[test]
     fn trade_single_ex_ante_variables_keep_whole_share_buys_as_integer_json() {
         let vars = trade_single_ex_ante_variables(SingleExAnteFields {
             person_id: "person-1",
@@ -2521,6 +2553,7 @@ mod tests {
             isin: "US0378331005",
             side: TradeSide::Buy,
             estimated_order_volume: 123.45678,
+            estimated_order_volume_exact: None,
             number_of_shares: NumberOfShares::Whole(9_007_199_254_740_993),
             venue: "MUNC",
             is_whole_position_sold: false,
@@ -3625,9 +3658,6 @@ mod trailing_stop_tests {
             trail.wire().unwrap(),
             json!({"trailType": "PERCENTAGE", "trailOffset": 5.1234567891})
         );
-        assert_eq!(
-            trail.initial_stop(100.0).unwrap(),
-            100.0 - (5.1234567891 / 100.0) * 100.0
-        );
+        assert_eq!(trail.initial_stop(100.0).unwrap(), 94.8765);
     }
 }

@@ -103,6 +103,26 @@ Unix account running the CLI. Prefer keyring-backed storage where available.
   work, while write commands are blocked locally until you run `sc login` again
   without `--local-read-only`.
 
+## Local Broker portfolio access
+
+Allow only the listed Broker portfolio IDs (case-sensitive):
+
+```toml
+[access_controls]
+allowed_broker_portfolio_ids = ["portfolio-1", "portfolio-2"]
+```
+
+Omit the setting to allow all supported Broker portfolios available to your
+account; use `[]` to disable Broker portfolio access.
+
+`sc broker portfolios` lists only permitted portfolios. A denied selection
+fails with exit code 10 (`broker_portfolio_not_allowed` in JSON mode). To change
+a denied saved selection, run `sc broker context select --portfolio-id <ID>`
+or pass `--portfolio-id` on a command that supports it.
+
+Controls apply locally to Broker portfolio commands. Other products,
+portfolio-independent commands and backend permissions are unaffected.
+
 ## Local trade controls
 
 You can optionally define local trade controls for the CLI:
@@ -122,9 +142,11 @@ Trade-control behavior:
 - If both `allowed_isins` and `denied_isins` are configured, the effective set is `allowed_isins - denied_isins`.
 - `max_order_notional` is checked against the prepared order notional before submission.
 
-`max_order_notional` checks the estimated order volume, rounded to four decimal
-places. It is not a maximum execution-cost guarantee. For a buy limit above the
-stop, execution cost can exceed the estimate.
+`max_order_notional` checks the exact estimated order volume for eligible EIX
+fractional orders within the supported calculation bounds. Other orders retain
+four-decimal estimated volumes. It is not
+a maximum execution-cost guarantee. For a buy limit above the stop, execution
+cost can exceed the estimate.
 
 These controls apply only when trading through `sc`. They do not change account
 permissions or backend trading permissions.

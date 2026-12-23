@@ -1,6 +1,9 @@
 use super::*;
+use crate::broker::holdings::project_broker_holdings_response;
+use crate::broker::quote::project_broker_quote_response;
+use crate::broker::search::project_broker_search_response;
+use crate::broker::watchlist::project_broker_watchlist_response;
 use crate::broker_queries::BrokerInput;
-use crate::machine::classify_error;
 use serde_json::json;
 
 fn broker_input(include_year_to_date: bool) -> BrokerInput {
@@ -227,100 +230,6 @@ fn project_broker_overview_exposes_only_supported_return_fields() {
 }
 
 #[test]
-fn project_broker_holdings_sorts_items() {
-    let input = broker_input(false);
-    let response = json!({
-        "account": {
-            "brokerPortfolio": {
-                "inventory": {
-                    "items": [
-                        {"isin":"B","name":"Beta","type":"ETF","inventory":{"position":{}},"portfolioIsinPerformance":{},"quoteTick":{}},
-                        {"isin":"A","name":"Alpha","type":"STOCK","inventory":{"position":{}},"portfolioIsinPerformance":{},"quoteTick":{}}
-                    ]
-                }
-            }
-        }
-    });
-
-    let projected = project_broker_holdings_response(&input, &response).expect("project");
-    assert_eq!(projected["count"], 2);
-    assert_eq!(projected["security_count"], 2);
-    assert_eq!(projected["crypto_count"], 0);
-    assert_eq!(projected["items"][0]["isin"], "A");
-    assert_eq!(projected["items"][0]["kind"], "security");
-    assert_eq!(projected["crypto_items"], json!([]));
-}
-
-#[test]
-fn project_broker_holdings_maps_crypto_coin_and_all_etp_positions() {
-    let input = broker_input(false);
-    let response = json!({
-        "account": {
-            "brokerPortfolio": {
-                "inventory": {
-                    "items": [{
-                        "isin": "US0378331005",
-                        "name": "Apple",
-                        "type": "STOCK",
-                        "inventory": {"position": {"filled": 1, "pending": 0, "blocked": 0}},
-                        "portfolioIsinPerformance": {"valuation": 200, "currency": "EUR"},
-                        "quoteTick": {"venue": "MUNC", "midPrice": 200, "currency": "EUR"}
-                    }]
-                },
-                "crypto": {
-                    "coins": [{
-                        "ticker": "BTC",
-                        "name": "Bitcoin",
-                        "position": {"filled": 0.25, "sellable": 0.2, "pending": 0.05},
-                        "inventory": [
-                            {
-                                "isin": "DE000A3GPMN9",
-                                "etpSecurity": {
-                                    "name": "Bitcoin ETP B",
-                                    "inventory": null
-                                }
-                            },
-                            {
-                                "isin": "CH0454664001",
-                                "etpSecurity": {
-                                    "name": "Bitcoin ETP A",
-                                    "inventory": {
-                                        "position": {"blocked": 0.0, "filled": 1.5, "pending": 0.25}
-                                    }
-                                }
-                            }
-                        ]
-                    }]
-                }
-            }
-        }
-    });
-
-    let projected = project_broker_holdings_response(&input, &response).expect("project");
-    assert_eq!(projected["count"], 1);
-    assert_eq!(projected["items"][0]["isin"], "US0378331005");
-    assert_eq!(projected["crypto_count"], 1);
-    assert_eq!(projected["crypto_items"][0]["kind"], "crypto");
-    assert_eq!(projected["crypto_items"][0]["ticker"], "BTC");
-    assert_eq!(projected["crypto_items"][0]["name"], "Bitcoin");
-    assert_eq!(projected["crypto_items"][0]["position"]["filled"], 0.25);
-    assert_eq!(projected["crypto_items"][0]["position"]["sellable"], 0.2);
-    assert_eq!(projected["crypto_items"][0]["position"]["pending"], 0.05);
-    assert_eq!(
-        projected["crypto_items"][0]["etp_positions"][0]["isin"],
-        "CH0454664001"
-    );
-    assert_eq!(
-        projected["crypto_items"][0]["etp_positions"][0]["position"]["filled"],
-        1.5
-    );
-    assert_eq!(
-        projected["crypto_items"][0]["etp_positions"][1]["position"],
-        json!(null)
-    );
-}
-
-#[test]
 fn project_broker_order_venues_returns_supported_pairs_in_fixed_order() {
     let response = json!({
         "venues": {
@@ -400,24 +309,6 @@ fn project_broker_order_venues_rejects_malformed_or_duplicate_supported_data() {
             .to_string()
             .contains("duplicate supported order venue")
     );
-}
-
-#[test]
-fn project_broker_search_includes_query() {
-    let input = broker_input(false);
-    let response = json!({
-        "account": {
-            "brokerPortfolio": {
-                "simpleSecuritySearch": {
-                    "items": [{"isin":"A","name":"Alpha","type":"STOCK","quoteTick":{}}]
-                }
-            }
-        }
-    });
-
-    let projected = project_broker_search_response(&input, "apple", &response).expect("project");
-    assert_eq!(projected["query"], "apple");
-    assert_eq!(projected["count"], 1);
 }
 
 #[test]
@@ -539,346 +430,6 @@ fn project_broker_derivatives_search_maps_price_and_expiry_shapes() {
     assert_eq!(projected["items"][2]["factor"], "5");
     assert_eq!(projected["items"][2]["expiry_date"]["epoch_day"], 20833);
     assert_eq!(projected["items"][2]["expiry_is_open_end"], false);
-}
-
-#[test]
-fn project_broker_quote_response_maps_quote_fields() {
-    let input = broker_input(true);
-    let response = json!({
-        "account": {
-            "brokerPortfolio": {
-                "security": {
-                    "id": "security-1",
-                    "isin": "US0378331005",
-                    "name": "Apple",
-                    "type": "STOCK",
-                    "quoteTick": {
-                        "venue": "MUNC",
-                        "id": "tick-1",
-                        "midPrice": 201.1,
-                        "bidPrice": 201.0,
-                        "askPrice": 201.2,
-                        "currency": "USD",
-                        "timestampUtc": {
-                            "time": "2026-03-11T08:00:00Z"
-                        },
-                        "isOutdated": false,
-                        "performanceDate": {
-                            "date": "2026-03-11"
-                        },
-                        "performancesByTimeframe": [
-                            {
-                                "timeframe": "SINCE_BUY",
-                                "performance": 0.15,
-                                "simpleAbsoluteReturn": 30.0
-                            },
-                            {
-                                "timeframe": "ONE_WEEK",
-                                "performance": 0.02,
-                                "simpleAbsoluteReturn": 4.0
-                            },
-                            {
-                                "timeframe": "ONE_DAY",
-                                "performance": 0.01,
-                                "simpleAbsoluteReturn": 2.0
-                            }
-                        ]
-                    }
-                }
-            }
-        }
-    });
-
-    let projected =
-        project_broker_quote_response(&input, "US0378331005", &response).expect("project");
-    assert_eq!(projected["security_id"], "security-1");
-    assert_eq!(projected["isin"], "US0378331005");
-    assert_eq!(projected["name"], "Apple");
-    assert_eq!(projected["quote_tick_id"], "tick-1");
-    assert_eq!(projected["quote_mid_price"], 201.1);
-    assert_eq!(projected["quote_bid_price"], 201.0);
-    assert_eq!(projected["quote_ask_price"], 201.2);
-    assert_eq!(projected["quote_currency"], "USD");
-    assert_eq!(projected["quote_timestamp_utc"], "2026-03-11T08:00:00Z");
-    assert_eq!(projected["quote_performance_date"], "2026-03-11");
-    assert_eq!(projected["quote_performances"][0]["timeframe"], "ONE_DAY");
-    assert_eq!(projected["quote_performances"][1]["timeframe"], "ONE_WEEK");
-    assert_eq!(
-        projected["quote_performances"][2],
-        json!({
-            "timeframe": "SINCE_BUY", "performance": 0.15, "simple_absolute_return": 30.0
-        })
-    );
-}
-
-#[test]
-fn project_broker_quote_response_requires_matching_returned_isin() {
-    let input = broker_input(false);
-    let response = json!({
-        "account": {
-            "brokerPortfolio": {
-                "security": {
-                    "isin": "DE0007100000",
-                    "quoteTick": {}
-                }
-            }
-        }
-    });
-
-    let err = project_broker_quote_response(&input, "US0378331005", &response).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("does not match returned security isin")
-    );
-}
-
-#[test]
-fn project_broker_quote_response_requires_security_node() {
-    let input = broker_input(false);
-    let response = json!({
-        "account": {
-            "brokerPortfolio": {}
-        }
-    });
-
-    let err = project_broker_quote_response(&input, "US0378331005", &response).unwrap_err();
-    assert!(err.to_string().contains("account.brokerPortfolio.security"));
-}
-
-#[test]
-fn project_broker_chart_response_maps_series_fields() {
-    let response = json!({
-        "timeSeriesBySecurity": [
-            {
-                "isin": "US0378331005",
-                "timeFrame": "ONE_MONTH",
-                "currency": "EUR",
-                "source": "CONSOLIDATED",
-                "closingReferencePoint": {
-                    "midPrice": 184.12,
-                    "timestampUtc": {
-                        "time": "2026-05-22T21:59:59Z"
-                    }
-                },
-                "dataPoints": [
-                    {
-                        "midPrice": 185.01,
-                        "timestampUtc": {
-                            "time": "2026-05-23T09:00:00Z"
-                        }
-                    },
-                    {
-                        "midPrice": 183.50,
-                        "timestampUtc": {
-                            "time": "2026-05-24T09:00:00Z"
-                        }
-                    }
-                ]
-            }
-        ]
-    });
-
-    let projected = project_broker_chart_response(
-        "US0378331005",
-        crate::cli::BrokerChartTimeframe::OneMonth,
-        &response,
-    )
-    .expect("project");
-
-    assert_eq!(projected["isin"], "US0378331005");
-    assert_eq!(projected["timeframe"], "1m");
-    assert_eq!(projected["currency"], "EUR");
-    assert_eq!(projected["source"], "CONSOLIDATED");
-    assert_eq!(projected["closing_reference_point"]["mid_price"], 184.12);
-    assert_eq!(
-        projected["closing_reference_point"]["timestamp_utc"],
-        "2026-05-22T21:59:59Z"
-    );
-    assert_eq!(projected["data_points"][0]["mid_price"], 185.01);
-    assert_eq!(
-        projected["data_points"][0]["timestamp_utc"],
-        "2026-05-23T09:00:00Z"
-    );
-    assert_eq!(projected["data_points"][1]["mid_price"], 183.50);
-    assert_eq!(
-        projected["data_points"][1]["timestamp_utc"],
-        "2026-05-24T09:00:00Z"
-    );
-    assert_eq!(projected["point_count"], 2);
-}
-
-#[test]
-fn project_broker_chart_response_returns_empty_data_points_successfully() {
-    let response = json!({
-        "timeSeriesBySecurity": [
-            {
-                "isin": "US0378331005",
-                "timeFrame": "YEAR_TO_DATE",
-                "currency": "EUR",
-                "source": "CONSOLIDATED",
-                "closingReferencePoint": {
-                    "midPrice": 184.12,
-                    "timestampUtc": {
-                        "time": "2026-05-22T21:59:59Z"
-                    }
-                },
-                "dataPoints": []
-            }
-        ]
-    });
-
-    let projected = project_broker_chart_response(
-        "US0378331005",
-        crate::cli::BrokerChartTimeframe::YearToDate,
-        &response,
-    )
-    .expect("project");
-
-    assert_eq!(projected["data_points"], json!([]));
-    assert_eq!(projected["point_count"], 0);
-}
-
-#[test]
-fn project_broker_chart_response_requires_requested_timeframe() {
-    let response = json!({
-        "timeSeriesBySecurity": [
-            {
-                "isin": "US0378331005",
-                "timeFrame": "ONE_MONTH",
-                "currency": "EUR",
-                "source": "CONSOLIDATED",
-                "closingReferencePoint": {},
-                "dataPoints": []
-            }
-        ]
-    });
-
-    let err = project_broker_chart_response(
-        "US0378331005",
-        crate::cli::BrokerChartTimeframe::YearToDate,
-        &response,
-    )
-    .unwrap_err();
-
-    assert_eq!(
-        err.to_string(),
-        "Chart data is unavailable for ISIN 'US0378331005' in the 'ytd' timeframe."
-    );
-    let classified = classify_error(&err);
-    assert_eq!(classified.code, "broker_chart_data_unavailable");
-    assert_eq!(classified.exit_code, 10);
-}
-
-#[test]
-fn project_broker_chart_response_reports_empty_series_as_unavailable() {
-    let err = project_broker_chart_response(
-        "US0378331005",
-        crate::cli::BrokerChartTimeframe::OneDay,
-        &json!({"timeSeriesBySecurity": []}),
-    )
-    .unwrap_err();
-
-    assert_eq!(
-        err.to_string(),
-        "Chart data is unavailable for ISIN 'US0378331005' in the '1d' timeframe."
-    );
-    let classified = classify_error(&err);
-    assert_eq!(classified.code, "broker_chart_data_unavailable");
-    assert_eq!(classified.exit_code, 10);
-}
-
-#[test]
-fn project_broker_chart_response_rejects_malformed_nonmatching_series() {
-    let cases = [
-        json!([{}]),
-        json!([null]),
-        json!([42]),
-        json!([{"isin": "US0378331005"}]),
-        json!([{"isin": "US0378331005", "timeFrame": null}]),
-        json!([{"isin": "US0378331005", "timeFrame": 42}]),
-        json!([{"isin": "US0378331005", "timeFrame": " "}]),
-        json!([{"timeFrame": "YEAR_TO_DATE"}]),
-        json!([{"isin": null, "timeFrame": "YEAR_TO_DATE"}]),
-        json!([{"isin": 42, "timeFrame": "YEAR_TO_DATE"}]),
-        json!([{"isin": " ", "timeFrame": "YEAR_TO_DATE"}]),
-        json!([{"isin": "DE000BASF111", "timeFrame": "YEAR_TO_DATE"}]),
-        json!([
-            {"isin": "US0378331005", "timeFrame": "YEAR_TO_DATE"},
-            {}
-        ]),
-    ];
-
-    for series in cases {
-        let response = json!({"timeSeriesBySecurity": series});
-        let err = project_broker_chart_response(
-            "US0378331005",
-            crate::cli::BrokerChartTimeframe::OneMonth,
-            &response,
-        )
-        .unwrap_err();
-
-        let classified = classify_error(&err);
-        assert_eq!(classified.code, "broker_response_invalid", "{response}");
-        assert_eq!(classified.exit_code, 30, "{response}");
-    }
-}
-
-#[test]
-fn project_broker_chart_response_preserves_invalid_response_classification() {
-    let cases = [
-        json!({}),
-        json!({"timeSeriesBySecurity": null}),
-        json!({"timeSeriesBySecurity": {}}),
-        json!({
-            "timeSeriesBySecurity": [{
-                "timeFrame": "ONE_MONTH"
-            }]
-        }),
-        json!({
-            "timeSeriesBySecurity": [{
-                "isin": "DE000BASF111",
-                "timeFrame": "ONE_MONTH"
-            }]
-        }),
-    ];
-
-    for response in cases {
-        let err = project_broker_chart_response(
-            "US0378331005",
-            crate::cli::BrokerChartTimeframe::OneMonth,
-            &response,
-        )
-        .unwrap_err();
-
-        let classified = classify_error(&err);
-        assert_eq!(classified.code, "broker_response_invalid");
-        assert_eq!(classified.exit_code, 30);
-    }
-}
-
-#[test]
-fn project_broker_chart_response_requires_matching_returned_isin() {
-    let response = json!({
-        "timeSeriesBySecurity": [
-            {
-                "isin": "DE000BASF111",
-                "timeFrame": "ONE_MONTH",
-                "currency": "EUR",
-                "source": "CONSOLIDATED",
-                "closingReferencePoint": {},
-                "dataPoints": []
-            }
-        ]
-    });
-
-    let err = project_broker_chart_response(
-        "US0378331005",
-        crate::cli::BrokerChartTimeframe::OneMonth,
-        &response,
-    )
-    .unwrap_err();
-
-    assert!(err.to_string().contains("requested isin 'US0378331005'"));
 }
 
 #[test]
@@ -1088,6 +639,10 @@ fn project_broker_transaction_details_maps_security_trade_tax_fields() {
         json!(["tx-43", "tx-44"])
     );
     assert_eq!(projected["history"][0]["timestamp"], "2026-04-15T10:22:31");
+    assert_eq!(
+        projected["history"][0]["timestamp_utc"],
+        "2026-04-15T10:22:31Z"
+    );
     assert!(
         projected["history"][0]
             .get("timestamp_epoch_second")
@@ -1167,6 +722,10 @@ fn project_broker_transaction_details_maps_cash_transaction_fields() {
     assert_eq!(projected["linked_transaction_ids"], json!(["cash-2"]));
     assert_eq!(projected["history"][0]["state"], "BOOKED");
     assert_eq!(projected["history"][0]["timestamp"], "2026-04-17T09:30:00");
+    assert_eq!(
+        projected["history"][0]["timestamp_utc"],
+        "2026-04-17T09:30:00Z"
+    );
     assert!(
         projected["history"][0]
             .get("timestamp_epoch_second")
@@ -1244,6 +803,10 @@ fn project_broker_transaction_details_maps_non_trade_security_fields() {
     );
     assert_eq!(projected["history"][0]["state"], "BOOKED");
     assert_eq!(projected["history"][0]["timestamp"], "2026-04-18T11:45:00");
+    assert_eq!(
+        projected["history"][0]["timestamp_utc"],
+        "2026-04-18T11:45:00Z"
+    );
     assert!(
         projected["history"][0]
             .get("timestamp_epoch_second")
@@ -1331,6 +894,10 @@ fn project_broker_transaction_details_gracefully_maps_eltif() {
     assert_eq!(projected["linked_transaction_ids"], json!([]));
     assert_eq!(projected["history"][0]["amount"], "500.00");
     assert_eq!(projected["history"][0]["timestamp"], "2026-04-16T12:00:00");
+    assert_eq!(
+        projected["history"][0]["timestamp_utc"],
+        "2026-04-16T12:00:00Z"
+    );
     assert!(
         projected["history"][0]
             .get("timestamp_epoch_second")
@@ -1560,64 +1127,6 @@ fn project_broker_cash_breakdown_returns_nulls_when_payments_are_missing() {
             "available_for_derivatives": null
         })
     );
-}
-
-#[test]
-fn project_broker_savings_plans_flattens_and_filters() {
-    let input = broker_input(false);
-    let response = json!({
-        "account": {
-            "brokerPortfolio": {
-                "totalSavingsPlanAmount": "260",
-                "inventory": {
-                    "items": [
-                        {
-                            "isin": "B",
-                            "name": "Beta",
-                            "type": "ETF",
-                            "inventory": {
-                                "savingsPlan": null
-                            }
-                        },
-                        {
-                            "isin": "A",
-                            "name": "Alpha",
-                            "type": "STOCK",
-                            "inventory": {
-                                "savingsPlan": {
-                                    "amount": "100",
-                                    "frequency": "MONTHLY",
-                                    "dayOfTheMonth": 5,
-                                    "dynamizationRate": "0",
-                                    "paymentMethod": "REFERENCE_ACCOUNT",
-                                    "nextExecutionDate": {
-                                        "date": "2026-04-05",
-                                        "epochDay": 20549
-                                    }
-                                }
-                            }
-                        }
-                    ]
-                },
-                "crypto": {
-                    "coins": [
-                        {"ticker": "ETH", "name": "Ethereum", "savingsPlanAmount": "0"},
-                        {"ticker": "BTC", "name": "Bitcoin", "savingsPlanAmount": "160"}
-                    ]
-                }
-            }
-        }
-    });
-
-    let projected = project_broker_savings_plans_response(&input, &response).expect("project");
-    assert_eq!(projected["total_savings_plan_amount"], "260");
-    assert_eq!(projected["count"], 2);
-    assert_eq!(projected["non_crypto_count"], 1);
-    assert_eq!(projected["crypto_count"], 1);
-    assert_eq!(projected["items"][0]["kind"], "security");
-    assert_eq!(projected["items"][0]["isin"], "A");
-    assert_eq!(projected["items"][1]["kind"], "crypto");
-    assert_eq!(projected["items"][1]["ticker"], "BTC");
 }
 
 #[test]
@@ -1861,7 +1370,7 @@ fn quote_projections_reject_unsupported_venues_atomically_and_keep_null_quotes()
     let input = broker_input(false).with_quote_source(crate::quote_source::QuoteSource::Seix);
     for venue in [json!("XXXX"), Value::Null, json!("XETR"), json!("unknown")] {
         let tick = json!({"midPrice": 12345.6789, "venue": venue});
-        let response = json!({"account": {"brokerPortfolio": {
+        let response = json!({"financialInstrument": {"isin": "US0378331005"}, "account": {"brokerPortfolio": {
             "inventory": {"items": [{"isin": "A", "quoteTick": {"midPrice": 10, "venue": "SEIX"}}, {"isin": "B", "quoteTick": tick}]},
             "watchlist": {"items": [{"isin": "B", "quoteTick": tick}]},
             "simpleSecuritySearch": {"items": [{"isin": "B", "quoteTick": tick}]},
@@ -1886,9 +1395,32 @@ fn quote_projections_reject_unsupported_venues_atomically_and_keep_null_quotes()
         json!({}),
         json!({"midPrice": 100, "venue": "MUNC"}),
     ] {
-        let response = json!({"account": {"brokerPortfolio": {"security": {"isin": "US0378331005", "quoteTick": tick}}}});
+        let response = json!({"financialInstrument": {"isin": "US0378331005"}, "account": {"brokerPortfolio": {"security": {"isin": "US0378331005", "quoteTick": tick}}}});
         let projected = project_broker_quote_response(&input, "US0378331005", &response).unwrap();
         assert_eq!(projected["requested_quote_source"], "SEIX");
         assert_eq!(projected["quote_venue"], tick["venue"]);
+    }
+}
+
+#[test]
+fn portfolio_chart_timestamps_keep_grouped_precision_and_leap_seconds() {
+    for (raw, expected) in [
+        ("2024-01-01t01:00:00.1+01:00", "2024-01-01T00:00:00.100Z"),
+        ("2024-01-01 00:00:00.0001Z", "2024-01-01T00:00:00.000100Z"),
+        (
+            "2016-12-31T23:59:60.123456789123Z",
+            "2016-12-31T23:59:60.123456789Z",
+        ),
+    ] {
+        let mut response = portfolio_chart_fixture();
+        response["account"]["brokerPortfolio"]["timeseries"][0]["dataPoints"][0]["timestampUtc"]
+            ["time"] = json!(raw);
+        let mapped = project_broker_portfolio_chart_response(
+            &broker_input(true),
+            BrokerChartTimeframe::OneYear,
+            &response,
+        )
+        .unwrap();
+        assert_eq!(mapped["data_points"][0]["timestamp_utc"], expected);
     }
 }

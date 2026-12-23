@@ -1,14 +1,13 @@
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
+use crate::broker::transaction::{map_number_of_shares, project_history};
 use crate::broker_queries::{
     BrokerInput, NormalizedBrokerDerivativesSearchQueryInput, timestamp_value_or_null,
     validate_broker_chart_amount,
 };
 use crate::cli::BrokerChartTimeframe;
 use crate::trade_venue::TRADE_VENUES;
-
-pub(crate) const BROKER_CHART_DATA_UNAVAILABLE_PREFIX: &str = "Chart data is unavailable for ISIN ";
 
 pub fn project_broker_overview_response(input: &BrokerInput, response: &Value) -> Result<Value> {
     let valuation = response
@@ -57,155 +56,6 @@ pub fn project_broker_overview_response(input: &BrokerInput, response: &Value) -
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default(),
-    }))
-}
-
-pub fn project_broker_holdings_response(input: &BrokerInput, response: &Value) -> Result<Value> {
-    let portfolio = response
-        .get("account")
-        .and_then(|v| v.get("brokerPortfolio"))
-        .ok_or_else(|| anyhow!("Broker response invalid: missing account.brokerPortfolio"))?;
-    let items = portfolio
-        .get("inventory")
-        .and_then(|v| v.get("items"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            anyhow!("Broker response invalid: missing account.brokerPortfolio.inventory.items")
-        })?;
-
-    for item in items {
-        crate::quote_source::validate_quote_tick(&item["quoteTick"])
-            .map_err(|message| anyhow!("Broker response invalid: {message}"))?;
-    }
-
-    let mut projected = items
-        .iter()
-        .map(|item| {
-            let position = item
-                .get("inventory")
-                .and_then(|v| v.get("position"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            let quote = item.get("quoteTick").cloned().unwrap_or(Value::Null);
-            let performance = item
-                .get("portfolioIsinPerformance")
-                .cloned()
-                .unwrap_or(Value::Null);
-
-            json!({
-                "kind": "security",
-                "isin": item.get("isin").cloned().unwrap_or(Value::Null),
-                "name": item.get("name").cloned().unwrap_or(Value::Null),
-                "security_type": item.get("type").cloned().unwrap_or(Value::Null),
-                "quantity": position.get("filled").cloned().unwrap_or(Value::Null),
-                "pending_quantity": position.get("pending").cloned().unwrap_or(Value::Null),
-                "blocked_quantity": position.get("blocked").cloned().unwrap_or(Value::Null),
-                "fifo_price": position.get("fifoPrice").cloned().unwrap_or(Value::Null),
-                "valuation": performance.get("valuation").cloned().unwrap_or(Value::Null),
-                "valuation_currency": performance.get("currency").cloned().unwrap_or(Value::Null),
-                "quote_venue": quote.get("venue").cloned().unwrap_or(Value::Null),
-                "quote_mid_price": quote.get("midPrice").cloned().unwrap_or(Value::Null),
-                "quote_currency": quote.get("currency").cloned().unwrap_or(Value::Null),
-                "quote_timestamp_utc": timestamp_value_or_null(quote.get("timestampUtc")),
-                "quote_is_outdated": quote.get("isOutdated").cloned().unwrap_or(Value::Null),
-            })
-        })
-        .collect::<Vec<_>>();
-
-    projected.sort_by(|a, b| {
-        let a_isin = a.get("isin").and_then(Value::as_str).unwrap_or_default();
-        let b_isin = b.get("isin").and_then(Value::as_str).unwrap_or_default();
-        a_isin.cmp(b_isin)
-    });
-
-    let mut crypto_items = match portfolio.get("crypto") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(crypto) => {
-            let coins = crypto
-                .get("coins")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    anyhow!("Broker response invalid: missing account.brokerPortfolio.crypto.coins")
-                })?;
-
-            coins
-                .iter()
-                .map(|coin| -> Result<Value> {
-                    let etps = coin
-                        .get("inventory")
-                        .and_then(Value::as_array)
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "Broker response invalid: missing account.brokerPortfolio.crypto.coins.inventory"
-                            )
-                        })?;
-                    let mut etp_positions = etps
-                        .iter()
-                        .map(|etp| {
-                            let security = etp.get("etpSecurity");
-                            let position = security
-                                .and_then(|value| value.get("inventory"))
-                                .and_then(|value| value.get("position"));
-                            json!({
-                                "isin": etp.get("isin").cloned().unwrap_or(Value::Null),
-                                "name": security
-                                    .and_then(|value| value.get("name"))
-                                    .cloned()
-                                    .unwrap_or(Value::Null),
-                                "position": position.map(|value| json!({
-                                    "blocked": value.get("blocked").cloned().unwrap_or(Value::Null),
-                                    "filled": value.get("filled").cloned().unwrap_or(Value::Null),
-                                    "pending": value.get("pending").cloned().unwrap_or(Value::Null),
-                                })).unwrap_or(Value::Null),
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    etp_positions.sort_by(|a, b| {
-                        let a_isin = a.get("isin").and_then(Value::as_str).unwrap_or_default();
-                        let b_isin = b.get("isin").and_then(Value::as_str).unwrap_or_default();
-                        a_isin.cmp(b_isin)
-                    });
-
-                    let position = coin.get("position");
-                    Ok(json!({
-                        "kind": "crypto",
-                        "ticker": coin.get("ticker").cloned().unwrap_or(Value::Null),
-                        "name": coin.get("name").cloned().unwrap_or(Value::Null),
-                        "position": {
-                            "filled": position
-                                .and_then(|value| value.get("filled"))
-                                .cloned()
-                                .unwrap_or(Value::Null),
-                            "sellable": position
-                                .and_then(|value| value.get("sellable"))
-                                .cloned()
-                                .unwrap_or(Value::Null),
-                            "pending": position
-                                .and_then(|value| value.get("pending"))
-                                .cloned()
-                                .unwrap_or(Value::Null),
-                        },
-                        "etp_positions": etp_positions,
-                    }))
-                })
-                .collect::<Result<Vec<_>>>()?
-        }
-    };
-    crypto_items.sort_by(|a, b| {
-        let a_ticker = a.get("ticker").and_then(Value::as_str).unwrap_or_default();
-        let b_ticker = b.get("ticker").and_then(Value::as_str).unwrap_or_default();
-        a_ticker.cmp(b_ticker)
-    });
-
-    Ok(json!({
-        "requested_quote_source": input.quote_source().as_graphql(),
-        "account_id": input.account_id_value(),
-        "portfolio_id": input.portfolio_id_value(),
-        "count": projected.len(),
-        "security_count": projected.len(),
-        "crypto_count": crypto_items.len(),
-        "items": projected,
-        "crypto_items": crypto_items,
     }))
 }
 
@@ -308,59 +158,11 @@ pub fn project_broker_transaction_details_response(
         "is_cancellation": transaction.get("isCancellation").cloned().unwrap_or(Value::Null),
         "security": map_transaction_security_ref(transaction.get("security")),
         "linked_transaction_ids": map_linked_transaction_ids(transaction.get("linkedTransactions")),
-        "history": map_transaction_history_for_details(transaction),
+        "history": project_history(transaction),
         "security_trade": map_security_trade_details(transaction, typename),
         "cash": map_cash_transaction_details(transaction, typename),
         "non_trade_security": map_non_trade_security_details(transaction, typename),
         "eltif": map_eltif_transaction_details(transaction, typename),
-    }))
-}
-
-pub fn project_broker_watchlist_response(input: &BrokerInput, response: &Value) -> Result<Value> {
-    let items = response
-        .get("account")
-        .and_then(|v| v.get("brokerPortfolio"))
-        .and_then(|v| v.get("watchlist"))
-        .and_then(|v| v.get("items"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            anyhow!("Broker response invalid: missing account.brokerPortfolio.watchlist.items")
-        })?;
-
-    for item in items {
-        crate::quote_source::validate_quote_tick(&item["quoteTick"])
-            .map_err(|message| anyhow!("Broker response invalid: {message}"))?;
-    }
-
-    let mut projected = items
-        .iter()
-        .map(|item| {
-            let quote = item.get("quoteTick").cloned().unwrap_or(Value::Null);
-            json!({
-                "isin": item.get("isin").cloned().unwrap_or(Value::Null),
-                "name": item.get("name").cloned().unwrap_or(Value::Null),
-                "security_type": item.get("type").cloned().unwrap_or(Value::Null),
-                "quote_venue": quote.get("venue").cloned().unwrap_or(Value::Null),
-                "quote_mid_price": quote.get("midPrice").cloned().unwrap_or(Value::Null),
-                "quote_currency": quote.get("currency").cloned().unwrap_or(Value::Null),
-                "quote_timestamp_utc": timestamp_value_or_null(quote.get("timestampUtc")),
-                "quote_is_outdated": quote.get("isOutdated").cloned().unwrap_or(Value::Null),
-            })
-        })
-        .collect::<Vec<_>>();
-
-    projected.sort_by(|a, b| {
-        let a_isin = a.get("isin").and_then(Value::as_str).unwrap_or_default();
-        let b_isin = b.get("isin").and_then(Value::as_str).unwrap_or_default();
-        a_isin.cmp(b_isin)
-    });
-
-    Ok(json!({
-        "requested_quote_source": input.quote_source().as_graphql(),
-        "account_id": input.account_id_value(),
-        "portfolio_id": input.portfolio_id_value(),
-        "count": projected.len(),
-        "items": projected,
     }))
 }
 
@@ -406,57 +208,6 @@ pub fn project_broker_remove_savings_plan_response(
     }))
 }
 
-pub fn project_broker_search_response(
-    input: &BrokerInput,
-    search_term: &str,
-    response: &Value,
-) -> Result<Value> {
-    let items = response
-        .get("account")
-        .and_then(|v| v.get("brokerPortfolio"))
-        .and_then(|v| v.get("simpleSecuritySearch"))
-        .and_then(|v| v.get("items"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("Broker response invalid: missing account.brokerPortfolio.simpleSecuritySearch.items"))?;
-
-    for item in items {
-        crate::quote_source::validate_quote_tick(&item["quoteTick"])
-            .map_err(|message| anyhow!("Broker response invalid: {message}"))?;
-    }
-
-    let mut projected = items
-        .iter()
-        .map(|item| {
-            let quote = item.get("quoteTick").cloned().unwrap_or(Value::Null);
-            json!({
-                "isin": item.get("isin").cloned().unwrap_or(Value::Null),
-                "name": item.get("name").cloned().unwrap_or(Value::Null),
-                "security_type": item.get("type").cloned().unwrap_or(Value::Null),
-                "quote_venue": quote.get("venue").cloned().unwrap_or(Value::Null),
-                "quote_mid_price": quote.get("midPrice").cloned().unwrap_or(Value::Null),
-                "quote_currency": quote.get("currency").cloned().unwrap_or(Value::Null),
-                "quote_timestamp_utc": timestamp_value_or_null(quote.get("timestampUtc")),
-                "quote_is_outdated": quote.get("isOutdated").cloned().unwrap_or(Value::Null),
-            })
-        })
-        .collect::<Vec<_>>();
-
-    projected.sort_by(|a, b| {
-        let a_isin = a.get("isin").and_then(Value::as_str).unwrap_or_default();
-        let b_isin = b.get("isin").and_then(Value::as_str).unwrap_or_default();
-        a_isin.cmp(b_isin)
-    });
-
-    Ok(json!({
-        "requested_quote_source": input.quote_source().as_graphql(),
-        "account_id": input.account_id_value(),
-        "portfolio_id": input.portfolio_id_value(),
-        "query": search_term,
-        "count": projected.len(),
-        "items": projected,
-    }))
-}
-
 pub fn project_broker_derivatives_search_response(
     input: &BrokerInput,
     query: &NormalizedBrokerDerivativesSearchQueryInput,
@@ -492,90 +243,6 @@ pub fn project_broker_derivatives_search_response(
         "total_available": pagination.get("totalAvailable").cloned().unwrap_or(Value::Null),
         "count": projected.len(),
         "items": projected,
-    }))
-}
-
-pub fn project_broker_quote_response(
-    input: &BrokerInput,
-    requested_isin: &str,
-    response: &Value,
-) -> Result<Value> {
-    let security = response
-        .get("account")
-        .and_then(|v| v.get("brokerPortfolio"))
-        .and_then(|v| v.get("security"))
-        .ok_or_else(|| {
-            anyhow!("Broker response invalid: missing account.brokerPortfolio.security")
-        })?;
-    let actual_isin = security
-        .get("isin")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            anyhow!("Broker response invalid: missing account.brokerPortfolio.security.isin")
-        })?;
-    if actual_isin != requested_isin {
-        return Err(anyhow!(
-            "Broker response invalid: requested isin '{requested_isin}' does not match returned security isin '{actual_isin}'"
-        ));
-    }
-
-    let quote = security.get("quoteTick").cloned().unwrap_or(Value::Null);
-    crate::quote_source::validate_quote_tick(&quote)
-        .map_err(|message| anyhow!("Broker response invalid: {message}"))?;
-    let mut performances = quote
-        .get("performancesByTimeframe")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    performances.sort_by(|a, b| {
-        let a_timeframe = a
-            .get("timeframe")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let b_timeframe = b
-            .get("timeframe")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        a_timeframe.cmp(b_timeframe)
-    });
-    let mapped_performances = performances
-        .iter()
-        .map(|entry| {
-            json!({
-                "timeframe": entry.get("timeframe").cloned().unwrap_or(Value::Null),
-                "performance": entry.get("performance").cloned().unwrap_or(Value::Null),
-                "simple_absolute_return": entry
-                    .get("simpleAbsoluteReturn")
-                    .cloned()
-                    .unwrap_or(Value::Null),
-            })
-        })
-        .collect::<Vec<_>>();
-
-    Ok(json!({
-        "requested_quote_source": input.quote_source().as_graphql(),
-        "account_id": input.account_id_value(),
-        "portfolio_id": input.portfolio_id_value(),
-        "security_id": security.get("id").cloned().unwrap_or(Value::Null),
-        "isin": actual_isin,
-        "name": security.get("name").cloned().unwrap_or(Value::Null),
-        "security_type": security.get("type").cloned().unwrap_or(Value::Null),
-        "quote_tick_id": quote.get("id").cloned().unwrap_or(Value::Null),
-        "quote_venue": quote.get("venue").cloned().unwrap_or(Value::Null),
-        "quote_mid_price": quote.get("midPrice").cloned().unwrap_or(Value::Null),
-        "quote_bid_price": quote.get("bidPrice").cloned().unwrap_or(Value::Null),
-        "quote_ask_price": quote.get("askPrice").cloned().unwrap_or(Value::Null),
-        "quote_currency": quote.get("currency").cloned().unwrap_or(Value::Null),
-        "quote_timestamp_utc": timestamp_value_or_null(quote.get("timestampUtc")),
-        "quote_is_outdated": quote.get("isOutdated").cloned().unwrap_or(Value::Null),
-        "quote_performance_date": quote
-            .get("performanceDate")
-            .and_then(|v| v.get("date"))
-            .cloned()
-            .unwrap_or(Value::Null),
-        "quote_performances": mapped_performances,
     }))
 }
 
@@ -654,107 +321,14 @@ fn map_broker_portfolio_chart_point(point: &Value) -> Result<Value> {
         .ok_or_else(|| {
             anyhow!("Broker response invalid: timestampUtc.time must be an RFC3339 string")
         })?;
-    let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp)
-        .map_err(|_| {
+    let timestamp = crate::platform::timestamp::Timestamp::parse(timestamp)
+        .ok_or_else(|| {
             anyhow!("Broker response invalid: timestampUtc.time must be an RFC3339 string")
         })?
-        .with_timezone(&chrono::Utc)
-        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+        .format_utc_auto();
     Ok(
         json!({ "valuation": valuation, "absolute_return": absolute_return, "timestamp_utc": timestamp }),
     )
-}
-
-pub fn project_broker_chart_response(
-    requested_isin: &str,
-    requested_timeframe: BrokerChartTimeframe,
-    response: &Value,
-) -> Result<Value> {
-    let series = response
-        .get("timeSeriesBySecurity")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("Broker response invalid: missing timeSeriesBySecurity"))?;
-
-    let requested_isin = requested_isin.trim();
-    let requested_timeframe_graphql = requested_timeframe.as_graphql();
-    let requested_timeframe_cli = requested_timeframe.as_cli_value();
-    let matching_series = series
-        .iter()
-        .find(|entry| {
-            entry
-                .get("timeFrame")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                == Some(requested_timeframe_graphql)
-        })
-        .ok_or_else(|| {
-            for entry in series {
-                if entry
-                    .get("timeFrame")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .is_none()
-                {
-                    return anyhow!(
-                        "Broker response invalid: missing or invalid timeSeriesBySecurity[].timeFrame"
-                    );
-                }
-                if entry.get("isin").and_then(Value::as_str).map(str::trim)
-                    != Some(requested_isin)
-                {
-                    return anyhow!(
-                        "Broker response invalid: missing or mismatched timeSeriesBySecurity[].isin"
-                    );
-                }
-            }
-            anyhow!(
-                "{BROKER_CHART_DATA_UNAVAILABLE_PREFIX}'{requested_isin}' in the '{requested_timeframe_cli}' timeframe."
-            )
-        })?;
-
-    let actual_isin = matching_series
-        .get("isin")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow!("Broker response invalid: missing timeSeriesBySecurity[].isin"))?;
-    if actual_isin != requested_isin {
-        return Err(anyhow!(
-            "Broker response invalid: requested isin '{requested_isin}' does not match returned security isin '{actual_isin}'"
-        ));
-    }
-
-    let raw_data_points = matching_series
-        .get("dataPoints")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let data_points = raw_data_points
-        .iter()
-        .map(map_broker_chart_point)
-        .collect::<Vec<_>>();
-
-    Ok(json!({
-        "isin": actual_isin,
-        "timeframe": requested_timeframe_cli,
-        "currency": matching_series.get("currency").cloned().unwrap_or(Value::Null),
-        "source": matching_series.get("source").cloned().unwrap_or(Value::Null),
-        "closing_reference_point": map_broker_chart_point(
-            matching_series
-                .get("closingReferencePoint")
-                .unwrap_or(&Value::Null),
-        ),
-        "data_points": data_points,
-        "point_count": raw_data_points.len(),
-    }))
-}
-
-fn map_broker_chart_point(point: &Value) -> Value {
-    json!({
-        "mid_price": point.get("midPrice").cloned().unwrap_or(Value::Null),
-        "timestamp_utc": timestamp_value_or_null(point.get("timestampUtc")),
-    })
 }
 
 pub fn project_broker_security_news_response(
@@ -1083,124 +657,6 @@ pub fn project_broker_cash_breakdown_response(
     }))
 }
 
-pub fn project_broker_savings_plans_response(
-    input: &BrokerInput,
-    response: &Value,
-) -> Result<Value> {
-    let portfolio = response
-        .get("account")
-        .and_then(|v| v.get("brokerPortfolio"))
-        .ok_or_else(|| anyhow!("Broker response invalid: missing account.brokerPortfolio"))?;
-
-    let total_savings_plan_amount = portfolio
-        .get("totalSavingsPlanAmount")
-        .cloned()
-        .unwrap_or(Value::Null);
-
-    let security_items = portfolio
-        .get("inventory")
-        .and_then(|v| v.get("items"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            anyhow!("Broker response invalid: missing account.brokerPortfolio.inventory.items")
-        })?;
-
-    let mut non_crypto_items = security_items
-        .iter()
-        .filter_map(|item| {
-            let savings_plan = item
-                .get("inventory")
-                .and_then(|v| v.get("savingsPlan"))
-                .filter(|v| !v.is_null())?;
-            let next_execution = savings_plan
-                .get("nextExecutionDate")
-                .cloned()
-                .unwrap_or(Value::Null);
-
-            Some(json!({
-                "kind": "security",
-                "isin": item.get("isin").cloned().unwrap_or(Value::Null),
-                "name": item.get("name").cloned().unwrap_or(Value::Null),
-                "security_type": item.get("type").cloned().unwrap_or(Value::Null),
-                "amount": savings_plan.get("amount").cloned().unwrap_or(Value::Null),
-                "frequency": savings_plan.get("frequency").cloned().unwrap_or(Value::Null),
-                "day_of_month": savings_plan.get("dayOfTheMonth").cloned().unwrap_or(Value::Null),
-                "dynamization_rate": savings_plan.get("dynamizationRate").cloned().unwrap_or(Value::Null),
-                "payment_method": savings_plan.get("paymentMethod").cloned().unwrap_or(Value::Null),
-                "next_execution_date": next_execution.get("date").cloned().unwrap_or(Value::Null),
-                "next_execution_epoch_day": next_execution.get("epochDay").cloned().unwrap_or(Value::Null),
-            }))
-        })
-        .collect::<Vec<_>>();
-
-    let crypto_coins = portfolio
-        .get("crypto")
-        .and_then(|v| v.get("coins"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut crypto_items = crypto_coins
-        .into_iter()
-        .filter_map(|coin| {
-            let amount = coin
-                .get("savingsPlanAmount")
-                .cloned()
-                .unwrap_or(Value::Null);
-            if !is_non_zero_decimal(&amount) {
-                return None;
-            }
-            Some(json!({
-                "kind": "crypto",
-                "ticker": coin.get("ticker").cloned().unwrap_or(Value::Null),
-                "name": coin.get("name").cloned().unwrap_or(Value::Null),
-                "amount": amount,
-            }))
-        })
-        .collect::<Vec<_>>();
-
-    non_crypto_items.sort_by(|a, b| {
-        let a_isin = a.get("isin").and_then(Value::as_str).unwrap_or_default();
-        let b_isin = b.get("isin").and_then(Value::as_str).unwrap_or_default();
-        a_isin.cmp(b_isin)
-    });
-    crypto_items.sort_by(|a, b| {
-        let a_ticker = a.get("ticker").and_then(Value::as_str).unwrap_or_default();
-        let b_ticker = b.get("ticker").and_then(Value::as_str).unwrap_or_default();
-        a_ticker.cmp(b_ticker)
-    });
-
-    let non_crypto_count = non_crypto_items.len();
-    let crypto_count = crypto_items.len();
-    let mut items = non_crypto_items;
-    items.extend(crypto_items);
-
-    Ok(json!({
-        "account_id": input.account_id_value(),
-        "portfolio_id": input.portfolio_id_value(),
-        "total_savings_plan_amount": total_savings_plan_amount,
-        "count": items.len(),
-        "non_crypto_count": non_crypto_count,
-        "crypto_count": crypto_count,
-        "items": items,
-    }))
-}
-
-fn is_non_zero_decimal(value: &Value) -> bool {
-    match value {
-        Value::Number(number) => number
-            .as_f64()
-            .map(|parsed| parsed.is_finite() && parsed > 0.0)
-            .unwrap_or(false),
-        Value::String(raw) => raw
-            .trim()
-            .parse::<f64>()
-            .map(|parsed| parsed.is_finite() && parsed > 0.0)
-            .unwrap_or(false),
-        _ => false,
-    }
-}
-
 fn map_broker_transaction_detail_type(typename: &str) -> Value {
     let detail_type = match typename {
         "BrokerSecurityTransaction" => "security_trade",
@@ -1231,35 +687,6 @@ fn map_linked_transaction_ids(raw: Option<&Value>) -> Value {
                 items
                     .iter()
                     .map(|item| item.get("id").cloned().unwrap_or(Value::Null))
-                    .collect(),
-            )
-        })
-        .unwrap_or_else(|| Value::Array(Vec::new()))
-}
-
-fn map_transaction_history_for_details(transaction: &Value) -> Value {
-    let history = transaction
-        .get("securityTransactionHistory")
-        .or_else(|| transaction.get("cashTransactionHistory"))
-        .or_else(|| transaction.get("nonTradeSecurityTransactionHistory"))
-        .or_else(|| transaction.get("eltifTransactionHistory"))
-        .or_else(|| transaction.get("transactionHistory"));
-
-    history
-        .and_then(Value::as_array)
-        .map(|items| {
-            Value::Array(
-                items.iter()
-                    .map(|item| {
-                        json!({
-                            "state": item.get("state").cloned().unwrap_or(Value::Null),
-                            "timestamp": timestamp_value_or_null(item.get("time").or_else(|| item.get("timestamp"))),
-                            "number_of_shares": map_number_of_shares(item.get("numberOfShares")),
-                            "execution_price": item.get("executionPrice").cloned().unwrap_or(Value::Null),
-                            "amount": item.get("amount").cloned().unwrap_or(Value::Null),
-                            "eltif_quantity": item.get("eltifQuantity").cloned().unwrap_or(Value::Null),
-                        })
-                    })
                     .collect(),
             )
         })
@@ -1379,16 +806,6 @@ fn map_eltif_transaction_details(transaction: &Value, typename: &str) -> Value {
             .unwrap_or(Value::Null),
         "cancelable_details": map_cancelable_details(transaction.get("cancelableDetails")),
     })
-}
-
-fn map_number_of_shares(raw: Option<&Value>) -> Value {
-    match raw {
-        Some(value) if !value.is_null() => json!({
-            "filled": value.get("filled").cloned().unwrap_or(Value::Null),
-            "total": value.get("total").cloned().unwrap_or(Value::Null),
-        }),
-        _ => Value::Null,
-    }
 }
 
 fn map_trade_transaction_amounts(raw: Option<&Value>) -> Value {

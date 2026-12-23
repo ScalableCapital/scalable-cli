@@ -173,7 +173,7 @@ fn project_overnight_transactions_maps_cash_transaction_page_in_backend_order() 
                 "id": "sav-1",
                 "moreTransactions": {
                     "cursor": "next-page",
-                    "total": 2,
+                    "total": 5,
                     "transactions": [
                         {
                             "id": "tx-2",
@@ -210,7 +210,7 @@ fn project_overnight_transactions_maps_cash_transaction_page_in_backend_order() 
     let projected = project_overnight_transactions_response(&input, &response).expect("project");
 
     assert_eq!(projected["cursor"], "next-page");
-    assert_eq!(projected["total"], 2);
+    assert_eq!(projected["total"], 5);
     assert_eq!(projected["count"], 2);
     assert_eq!(projected["items"][0]["id"], "tx-2");
     assert_eq!(projected["items"][1]["id"], "tx-1");

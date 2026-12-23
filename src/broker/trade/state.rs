@@ -1,10 +1,10 @@
-//! Coordination for the confirmation and submission-attempt stores.
+//! Coordination for confirmation-owned trade submission state.
 
 use std::fs;
 
 use anyhow::Result;
 
-use super::{attempt::delete_attempt_store, confirmation::delete_confirmation_store};
+use super::confirmation::delete_confirmation_store;
 
 /// Hold from the phase-2 confirmation read through submission and consumption.
 /// All state writers require this guard, including previews and logout cleanup.
@@ -19,14 +19,21 @@ impl TradeStateLock {
             _file: crate::platform::state_lock::acquire("trade_state.lock", "trade state")?,
         })
     }
+
+    pub(crate) fn for_submission() -> Result<Self> {
+        let file = crate::platform::state_lock::try_acquire("trade_state.lock", "trade state")?
+            .ok_or_else(|| crate::diagnostic::Diagnostic::new(
+                "trade_submission_busy", 30,
+                "Another trade operation is active. No placement request was sent in this call. Do not automatically retry. Establish the active operation's outcome before deliberately invoking an eligible confirmation.",
+                vec!["Check the active operation's result and the original portfolio's orders and transactions before deciding whether to retry. Lock availability does not establish non-placement.".into()],
+            ))?;
+        Ok(Self { _file: file })
+    }
 }
 
 pub(crate) fn clear_on_logout() -> Result<()> {
     let state = TradeStateLock::acquire()?;
-    // Attempt both deletions, preserving the best-effort logout cleanup contract.
-    let attempt = delete_attempt_store(&state);
-    let confirmation = delete_confirmation_store(&state);
-    attempt.and(confirmation)
+    delete_confirmation_store(&state)
 }
 
 #[cfg(all(test, any(unix, windows)))]
@@ -49,6 +56,11 @@ mod tests {
     #[test]
     #[ignore = "subprocess worker for trade_state_lock_serializes_processes"]
     fn trade_state_lock_process_worker() {
+        let busy = TradeStateLock::for_submission().err().unwrap();
+        assert_eq!(
+            crate::machine::classify_error(&busy).code,
+            "trade_submission_busy"
+        );
         println!("trade-lock-ready");
         std::io::stdout().flush().unwrap();
         let _state = TradeStateLock::acquire().unwrap();

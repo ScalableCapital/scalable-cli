@@ -1,5 +1,7 @@
 #![warn(clippy::all)]
 
+use crate::broker::portfolios::context::bootstrap_broker_context_after_login;
+
 use crate::platform::EXECUTABLE_NAME;
 
 mod active_session;
@@ -20,6 +22,7 @@ mod channel;
 mod cli;
 mod command_handlers;
 mod config;
+mod decimal;
 mod diagnostic;
 mod execution_context;
 mod fixed_term;
@@ -33,7 +36,7 @@ mod payload_fingerprint;
 pub mod platform;
 mod quote_source;
 mod quotes;
-mod savings_plan_confirmation;
+mod retirement;
 mod savings_plan_presentation;
 pub mod session;
 pub mod token;
@@ -55,11 +58,11 @@ use clap::{Parser, error::ErrorKind};
 use serde_json::{Value, json};
 
 use crate::auth::{login_with_device_code, revoke_tokens_on_logout_best_effort};
+use crate::broker::savings_plans::confirmation::clear_on_logout as clear_savings_plan_confirmation_on_logout;
 use crate::broker::trade::controls::TradeControlsPolicy;
 use crate::broker::trade::state::clear_on_logout as clear_trade_state_on_logout;
 use crate::broker_commands::{
-    HumanBrokerOutput, bootstrap_broker_context_after_login, run_broker_command_human,
-    run_broker_command_machine,
+    HumanBrokerOutput, run_broker_command_human, run_broker_command_machine,
 };
 use crate::broker_context::delete_context as delete_broker_context;
 use crate::cli::{
@@ -75,8 +78,6 @@ use crate::machine::{print_clap_error, print_error, print_success};
 use crate::overnight::{
     HumanOvernightOutput, run_overnight_command_human, run_overnight_command_machine,
 };
-use crate::platform::dpop::DpopRuntimeOptions;
-use crate::savings_plan_confirmation::clear_on_logout as clear_savings_plan_confirmation_on_logout;
 use crate::savings_plan_presentation::{
     COMPLIANCE_RULE_ID as SAVINGS_PLAN_COMPLIANCE_RULE_ID,
     PRESENTATION_FORMAT as SAVINGS_PLAN_PRESENTATION_FORMAT,
@@ -143,6 +144,10 @@ pub(crate) fn command_requests_json_envelope(command: &Commands) -> bool {
         Commands::Logout(args) => args.json,
         Commands::Whoami(args) => args.json,
         Commands::Quotes(args) => args.json,
+        Commands::Retirement(args) => {
+            let retirement::Command::Overview { json, .. } = &args.command;
+            args.json || *json
+        }
         Commands::Wealth(args) => {
             args.json
                 || match &args.command {
@@ -315,6 +320,21 @@ fn normalize_price_alert_args(
                 json: false,
             })
         }
+        Some(BrokerPriceAlertsCommand::Update(mut update_args)) => {
+            reject_price_alert_list_only_flags(active_only)?;
+            inherit_portfolio_id_and_json(
+                &mut update_args.portfolio_id,
+                &mut update_args.json,
+                portfolio_id,
+                json,
+            );
+            Ok(crate::cli::BrokerPriceAlertsArgs {
+                command: Some(BrokerPriceAlertsCommand::Update(update_args)),
+                portfolio_id: None,
+                active_only: false,
+                json: false,
+            })
+        }
         Some(BrokerPriceAlertsCommand::Remove(mut remove_args)) => {
             reject_price_alert_list_only_flags(active_only)?;
             inherit_portfolio_id_and_json(
@@ -342,7 +362,7 @@ fn normalize_price_alert_args(
 fn reject_price_alert_list_only_flags(active_only: bool) -> Result<()> {
     if active_only {
         bail!(
-            "Broker input invalid: `--active-only` is only supported for `{EXECUTABLE_NAME} broker price-alerts` without `add` or `remove`"
+            "Broker input invalid: `--active-only` is only supported for `{EXECUTABLE_NAME} broker price-alerts` without a mutation subcommand"
         );
     }
 
@@ -586,6 +606,7 @@ fn broker_command_requests_json(command: &BrokerCommand) -> bool {
         BrokerCommand::SecurityNews(args) => args.json,
         BrokerCommand::PriceAlerts(args) => match &args.command {
             Some(BrokerPriceAlertsCommand::Add(add_args)) => add_args.json,
+            Some(BrokerPriceAlertsCommand::Update(update_args)) => update_args.json,
             Some(BrokerPriceAlertsCommand::Remove(remove_args)) => remove_args.json,
             None => args.json,
         },
@@ -640,7 +661,7 @@ fn run_human_command(
                         session_manager,
                         env,
                         &env_cfg,
-                        &dpop_options,
+                        config,
                         "device code",
                         session_mode,
                     )
@@ -663,7 +684,7 @@ fn run_human_command(
                         &dpop_options,
                     );
                 }
-                session_manager.delete_active_locked()?;
+                session_manager.delete_active_if_matches(&stored)?;
                 println!("Logged out.");
             } else {
                 println!("No active session.");
@@ -675,6 +696,10 @@ fn run_human_command(
         Commands::Quotes(args) => {
             let payload = quotes::execute(args, config, session_manager)?;
             print_human_lines(&quotes::render(&payload));
+        }
+        Commands::Retirement(args) => {
+            let data = retirement::execute(args.command, config, session_manager)?;
+            print_human_lines(&retirement::render(&data));
         }
         Commands::Wealth(args) => {
             print_human_lines(&run_wealth_command_human(
@@ -698,7 +723,8 @@ fn run_human_command(
             }
         }
         Commands::Broker(args) => {
-            let payload = run_broker_command_human(args, config, session_manager)?;
+            let payload = run_broker_command_human(args, config, session_manager)
+                .map_err(broker_human_error)?;
             match payload {
                 HumanBrokerOutput::Json(value, compact) => {
                     print_human_json(&value, compact)?;
@@ -769,6 +795,24 @@ fn write_update_notice_to_standard_error(notice: &str) -> std::io::Result<()> {
     std::io::stderr().write_all(notice.as_bytes())
 }
 
+fn broker_human_error(err: anyhow::Error) -> anyhow::Error {
+    // Recovery diagnostics add machine hints without changing the existing
+    // human message/exit contract. Other typed Broker errors keep their policy.
+    if err
+        .downcast_ref::<diagnostic::Diagnostic>()
+        .is_some_and(|diagnostic| {
+            matches!(
+                diagnostic.code,
+                "order_submission_failed" | "confirmation_fields_mismatch"
+            )
+        })
+    {
+        machine::preserve_legacy_human_error(err)
+    } else {
+        err
+    }
+}
+
 fn print_human_json(value: &Value, compact: bool) -> Result<()> {
     let output = if compact {
         serde_json::to_string(value)?
@@ -805,13 +849,14 @@ fn run_machine_command(
                         &dpop_options,
                     );
                 }
-                session_manager.delete_active_locked()?;
+                session_manager.delete_active_if_matches(&stored)?;
                 return Ok(json!({"logged_out": true}));
             }
             Ok(json!({"logged_out": false}))
         }
         Commands::Whoami(args) => run_machine_whoami_command(args, config, session_manager),
         Commands::Quotes(args) => Ok(json!(quotes::execute(args, config, session_manager)?)),
+        Commands::Retirement(args) => retirement::execute(args.command, config, session_manager),
         Commands::Wealth(args) => {
             Ok(wealth::execute(args.command, config, session_manager)?.into_json())
         }
@@ -836,7 +881,7 @@ fn finalize_login_human(
     session_manager: &mut SessionManager,
     env: TargetEnv,
     env_cfg: &EnvConfig,
-    dpop_options: &DpopRuntimeOptions,
+    config: &AppConfig,
     mode_label: &str,
     session_mode: Option<SessionMode>,
 ) -> Result<()> {
@@ -845,7 +890,7 @@ fn finalize_login_human(
         println!("Local read-only mode is active for this session.");
     }
     cleanup_broker_context_best_effort();
-    match bootstrap_broker_context_after_login(session_manager, env, env_cfg, dpop_options) {
+    match bootstrap_broker_context_after_login(session_manager, env, env_cfg, config) {
         Ok(context) => {
             println!(
                 "Broker context auto-saved: account_id={}, portfolio_id={}",
@@ -906,6 +951,7 @@ fn machine_capabilities(config: &AppConfig) -> Value {
             "broker.security-news",
             "broker.price-alerts",
             "broker.price-alerts.add",
+            "broker.price-alerts.update",
             "broker.price-alerts.remove",
             "broker.savings-plans",
             "broker.savings-plans.add",
@@ -930,13 +976,22 @@ fn machine_capabilities(config: &AppConfig) -> Value {
         "workflows": {
             "broker.trade.buy": {
                 "mode": "two_phase_confirmation",
+                "fractional_shares": {
+                    "venue": "SEIX",
+                    "requires_portfolio_and_instrument_eligibility": true,
+                    "input_max_decimal_places": crate::broker::trade::numeric::EIX_QUANTITY_DECIMALS,
+                    "minimum_quantity": "0.000001",
+                    "rounding": "none",
+                    "buy_minimum": "Resolved instrument minimum; evaluated using the exact requested quantity and unrounded order value.",
+                    "amount_sizing": "Whole shares, unchanged."
+                },
                 "phase_1": "Run trade buy args with exactly one of --amount or --shares, and without --confirm, to preview and receive confirmation id.",
                 "phase_2": "Repeat the same trade buy args with exactly one of --amount or --shares and --confirm <id> to submit, and add --acknowledge-appropriateness-warning when phase 1 requires acknowledgement of an appropriateness warning.",
                 "preferred_output": "json",
-                "phase_1_command_template_json": format!("{EXECUTABLE_NAME} broker trade buy --isin <ISIN> --amount <AMOUNT> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] --json"),
-                "phase_2_command_template_json": format!("{EXECUTABLE_NAME} broker trade buy --isin <ISIN> --amount <AMOUNT> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] --confirm <CONFIRMATION_ID> [--acknowledge-appropriateness-warning] --json"),
-                "phase_1_command_template_json_shares": format!("{EXECUTABLE_NAME} broker trade buy --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] --json"),
-                "phase_2_command_template_json_shares": format!("{EXECUTABLE_NAME} broker trade buy --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] --confirm <CONFIRMATION_ID> [--acknowledge-appropriateness-warning] --json"),
+                "phase_1_command_template_json": format!("{EXECUTABLE_NAME} broker trade buy --isin <ISIN> --amount <AMOUNT> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] [--portfolio-id <PORTFOLIO_ID>] --json"),
+                "phase_2_command_template_json": format!("{EXECUTABLE_NAME} broker trade buy --isin <ISIN> --amount <AMOUNT> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] [--portfolio-id <PORTFOLIO_ID>] --confirm <CONFIRMATION_ID> [--acknowledge-appropriateness-warning] --json"),
+                "phase_1_command_template_json_shares": format!("{EXECUTABLE_NAME} broker trade buy --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] [--portfolio-id <PORTFOLIO_ID>] --json"),
+                "phase_2_command_template_json_shares": format!("{EXECUTABLE_NAME} broker trade buy --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--venue <VENUE>] [--portfolio-id <PORTFOLIO_ID>] --confirm <CONFIRMATION_ID> [--acknowledge-appropriateness-warning] --json"),
                 "raw_json_not_recommended_for_humans": true,
                 "phase_1_presentation_requirement": {
                     "rule_id": "pre_trade_full_disclosure_v1",
@@ -955,11 +1010,18 @@ fn machine_capabilities(config: &AppConfig) -> Value {
             },
             "broker.trade.sell": {
                 "mode": "two_phase_confirmation",
+                "eix_fractional_shares": {
+                    "requires_portfolio_and_instrument_eligibility": true,
+                    "input_max_decimal_places": crate::broker::trade::numeric::EIX_QUANTITY_DECIMALS,
+                    "minimum_quantity": "0.000001",
+                    "rounding": "none",
+                    "note": "Quantities above sellable holdings are rejected. Repeat original inputs for confirmation; exact shares are shown in calculation.shares."
+                },
                 "phase_1": "Run trade sell args without --confirm to preview and receive confirmation id.",
                 "phase_2": "Repeat the same trade sell args with --confirm <id> to submit.",
                 "preferred_output": "json",
-                "phase_1_command_template_json": format!("{EXECUTABLE_NAME} broker trade sell --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit|trailing-stop> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--trail-amount <EUR> | --trail-percent <PERCENT>] [--venue <VENUE>] --json"),
-                "phase_2_command_template_json": format!("{EXECUTABLE_NAME} broker trade sell --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit|trailing-stop> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--trail-amount <EUR> | --trail-percent <PERCENT>] [--venue <VENUE>] --confirm <CONFIRMATION_ID> --json"),
+                "phase_1_command_template_json": format!("{EXECUTABLE_NAME} broker trade sell --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit|trailing-stop> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--trail-amount <EUR> | --trail-percent <PERCENT>] [--venue <VENUE>] [--portfolio-id <PORTFOLIO_ID>] --json"),
+                "phase_2_command_template_json": format!("{EXECUTABLE_NAME} broker trade sell --isin <ISIN> --shares <SHARES> --order-type <market|limit|stop|stop-limit|trailing-stop> [--limit-price <LIMIT_PRICE>] [--stop-price <STOP_PRICE>] [--trail-amount <EUR> | --trail-percent <PERCENT>] [--venue <VENUE>] [--portfolio-id <PORTFOLIO_ID>] --confirm <CONFIRMATION_ID> --json"),
                 "raw_json_not_recommended_for_humans": true,
                 "phase_1_presentation_requirement": {
                     "rule_id": "pre_trade_full_disclosure_v1",
@@ -1001,6 +1063,7 @@ fn machine_capabilities(config: &AppConfig) -> Value {
             }
         },
         "local_trade_controls": trade_controls,
+        "local_access_controls": crate::broker::portfolios::capabilities(config),
         "exit_codes": {
             "validation_error": 10,
             "auth_or_config_error": 20,
@@ -1009,8 +1072,10 @@ fn machine_capabilities(config: &AppConfig) -> Value {
         }
     });
     if let Some(commands) = capabilities["commands"].as_array_mut() {
+        commands.push(json!(retirement::COMMAND));
         commands.extend(wealth::COMMAND_NAMES.map(|name| json!(name)));
     }
+    capabilities["command_metadata"][retirement::COMMAND] = retirement::capabilities();
     capabilities["command_metadata"]["wealth.portfolios"] = wealth::capabilities();
     capabilities["command_metadata"]["wealth.overview"] = wealth::overview_capabilities();
     capabilities
@@ -1022,6 +1087,7 @@ pub(crate) fn machine_command_name(command: &Commands) -> &'static str {
         Commands::Logout(_) => "logout",
         Commands::Whoami(_) => "whoami",
         Commands::Quotes(_) => "quotes",
+        Commands::Retirement(_) => retirement::COMMAND,
         Commands::Wealth(args) => match &args.command {
             wealth::WealthCommand::Portfolios(_) => "wealth.portfolios",
             wealth::WealthCommand::Overview(_) => "wealth.overview",
@@ -1076,6 +1142,7 @@ fn broker_machine_command_name(command: &BrokerCommand) -> &'static str {
         BrokerCommand::SecurityNews(_) => "broker.security-news",
         BrokerCommand::PriceAlerts(args) => match &args.command {
             Some(BrokerPriceAlertsCommand::Add(_)) => "broker.price-alerts.add",
+            Some(BrokerPriceAlertsCommand::Update(_)) => "broker.price-alerts.update",
             Some(BrokerPriceAlertsCommand::Remove(_)) => "broker.price-alerts.remove",
             None => "broker.price-alerts",
         },
@@ -1355,6 +1422,98 @@ mod tests {
     }
 
     #[test]
+    fn logout_removes_only_selected_session_after_redirected_revocation() {
+        let _lock = crate::lock_test_env();
+        for machine in [false, true] {
+            for replace_session in [true, false] {
+                let tmp = tempdir().expect("tempdir");
+                let _config_dir = EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_path_buf());
+                let mut origin = Server::new();
+                let mut target = Server::new();
+                let unexpected = target
+                    .mock("POST", mockito::Matcher::Any)
+                    .expect(0)
+                    .create();
+                let _channel_guard = crate::channel::TestEnvConfigOverrideGuard::set(EnvConfig {
+                    graphql_url: format!("{}/graphql", origin.url()),
+                    auth: AuthConfig {
+                        issuer: origin.url(),
+                        audience: "aud".to_string(),
+                        client_id: "client-id".to_string(),
+                    },
+                });
+                let config = AppConfig {
+                    auth: RuntimeAuthConfig {
+                        session_backend: SessionBackendPreference::File,
+                        signing_key_backend: DpopKeyBackend::File,
+                        pkcs11: None,
+                    },
+                    trade_controls: None,
+                    access_controls: None,
+                };
+                let options = crate::channel::current_dpop_runtime_options(&config);
+                crate::platform::dpop::DpopKeyMaterial::load_or_create_for_options(&options)
+                    .expect("key");
+                let selected = StoredSession {
+                    env: crate::channel::current_env(),
+                    session: Session {
+                        access_token: "synthetic-access-token".to_string(),
+                        refresh_token: Some("synthetic-refresh-token".to_string()),
+                        expires_at: Some(9_999_999_999),
+                        person_id: "person-1".to_string(),
+                        source: LoginSource::DeviceCode,
+                    },
+                    dpop_jwk_thumbprint: None,
+                    mode: None,
+                    refresh_recovery_pending: false,
+                };
+                let mut replacement = selected.clone();
+                replacement.session.access_token = "synthetic-replacement-token".to_string();
+                let replacement_for_response = replacement.clone();
+                let store_dir = tmp.path().to_path_buf();
+                let oauth = origin
+                    .mock("POST", "/oauth/revoke")
+                    .with_status(307)
+                    .with_header("location", &format!("{}/redirected", target.url()))
+                    .with_body_from_request(move |_| {
+                        if replace_session {
+                            let store = StorageBackend::File(
+                                FileStore::new(store_dir.clone()).expect("file store"),
+                            );
+                            SessionManager::with_store(store)
+                                .save_active_locked(&replacement_for_response)
+                                .expect("concurrent login");
+                        }
+                        Vec::new()
+                    })
+                    .expect(1)
+                    .create();
+                let graphql = origin
+                    .mock("POST", "/graphql")
+                    .with_status(307)
+                    .with_header("location", &format!("{}/redirected", target.url()))
+                    .expect(1)
+                    .create();
+                let mut manager = SessionManager::new(&config).expect("file-backed sessions");
+                manager.save_active(&selected).expect("save selected");
+                let command = Commands::Logout(LogoutArgs { json: machine });
+                if machine {
+                    let result = run_machine_command(command, &config, &mut manager)
+                        .expect("best-effort logout");
+                    assert_eq!(result, json!({"logged_out": true}));
+                } else {
+                    run_human_command(command, &config, &mut manager).expect("best-effort logout");
+                }
+                let expected = replace_session.then_some(replacement);
+                assert_eq!(manager.load_active().expect("active session"), expected);
+                oauth.assert();
+                graphql.assert();
+                unexpected.assert();
+            }
+        }
+    }
+
+    #[test]
     fn machine_logout_deletes_local_session_when_dpop_key_is_missing() {
         let _lock = crate::lock_test_env();
         let tmp = tempdir().expect("tempdir");
@@ -1376,6 +1535,7 @@ mod tests {
                 pkcs11: None,
             },
             trade_controls: None,
+            access_controls: None,
         };
         let store =
             StorageBackend::File(FileStore::new(tmp.path().to_path_buf()).expect("file store"));
@@ -1907,6 +2067,72 @@ mod tests {
 
         let err = normalize_command(command).unwrap_err();
         assert!(err.to_string().contains("--active-only"));
+    }
+
+    #[test]
+    fn price_alert_update_inherits_flags_and_child_portfolio_takes_precedence() {
+        for child_override in [false, true] {
+            let mut argv = vec![
+                "sc",
+                "broker",
+                "price-alerts",
+                "--portfolio-id",
+                "p-parent",
+                "--json",
+                "update",
+                "--alert-id",
+                "alert-1",
+                "--price",
+                "123.45",
+            ];
+            if child_override {
+                argv.extend(["--portfolio-id", "p-child"]);
+            }
+            let normalized = normalize_command(Cli::parse_from(argv).command).expect("normalize");
+            let context = crate::execution_context::ExecutionContext::from_command(&normalized);
+            assert!(context.requests_machine_output());
+            assert_eq!(context.command_name, "broker.price-alerts.update");
+            let Commands::Broker(BrokerArgs {
+                command: BrokerCommand::PriceAlerts(args),
+            }) = normalized
+            else {
+                panic!("price alerts")
+            };
+            let Some(BrokerPriceAlertsCommand::Update(args)) = args.command else {
+                panic!("update")
+            };
+            assert_eq!(
+                args.portfolio_id.as_deref(),
+                Some(if child_override {
+                    "p-child"
+                } else {
+                    "p-parent"
+                })
+            );
+            assert!(args.json);
+        }
+    }
+
+    #[test]
+    fn price_alert_update_rejects_list_only_flags() {
+        let command = Cli::parse_from([
+            "sc",
+            "broker",
+            "price-alerts",
+            "--active-only",
+            "update",
+            "--alert-id",
+            "alert-1",
+            "--price",
+            "123.45",
+        ])
+        .command;
+        assert!(
+            normalize_command(command)
+                .expect_err("list-only flag")
+                .to_string()
+                .contains("--active-only")
+        );
     }
 
     #[test]

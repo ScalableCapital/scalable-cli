@@ -232,6 +232,7 @@ fn fetch_json_with_retry<T: DeserializeOwned>(
         };
 
         let status = response.status();
+        crate::transport_security::reject_redirect(status, label)?;
         if !status.is_success() {
             // Issuer and JWKS response bodies are untrusted and can echo
             // credentials or operational details. Keep the failure category
@@ -858,6 +859,36 @@ Avd7QBCxvqXU+7acaZ2xxaV4
         let verified = verify_access_token_allow_expired(&token, &env_cfg)
             .expect("allow_expired should accept expired token");
         assert_eq!(verified.person_id, "person-1");
+    }
+
+    #[test]
+    fn verifier_rejects_discovery_and_jwks_redirects_without_retry() {
+        use crate::transport_security::tests::redirect_response;
+        for (path, label) in [(OIDC_DISCOVERY_PATH, "OIDC discovery"), ("/jwks", "JWKS")] {
+            for status in [302, 307, 308] {
+                let mut origin = Server::new();
+                let mut target = Server::new();
+                let unexpected = target.mock("GET", mockito::Matcher::Any).expect(0).create();
+                let redirect =
+                    redirect_response(origin.mock("GET", path), &target, status).create();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let message = if label == "JWKS" {
+                    fetch_jwks(&format!("{}{path}", origin.url()), deadline).map(|_| ())
+                } else {
+                    fetch_oidc_discovery(&origin.url(), deadline).map(|_| ())
+                }
+                .expect_err("redirect must fail verification")
+                .to_string();
+
+                assert!(message.contains(label), "{message}");
+                assert!(message.contains("redirect"), "{message}");
+                assert!(message.contains(&status.to_string()), "{message}");
+                assert!(message.contains("HTTPS"), "{message}");
+                assert!(!message.contains("synthetic-"), "{message}");
+                redirect.assert();
+                unexpected.assert();
+            }
+        }
     }
 
     #[test]

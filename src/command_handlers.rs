@@ -189,6 +189,7 @@ Avd7QBCxvqXU+7acaZ2xxaV4
                 pkcs11: None,
             },
             trade_controls: None,
+            access_controls: None,
         }
     }
 

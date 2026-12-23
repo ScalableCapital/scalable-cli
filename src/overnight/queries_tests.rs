@@ -170,3 +170,31 @@ fn overnight_transactions_query_requests_cash_transaction_fields() {
 fn discovery_requests_authoritative_configuration() {
     assert!(DISCOVER_OVERNIGHT_ACCOUNTS_QUERY.contains("configuration"));
 }
+
+#[test]
+fn overnight_time_ranges_compare_instants_before_epoch_truncation() {
+    let options =
+        |from, to| OvernightTransactionsOptions::new(20, None, &[], None, Some(from), Some(to));
+    let normalized = options(" 1970-01-01 01:30:00.1+01:30 ", "1970-01-01T00:00:00.100Z").unwrap();
+    let input = OvernightTransactionsInput::new("person-1", "sav-1", normalized).unwrap();
+    let variables = overnight_transactions_variables(&input);
+    assert_eq!(variables["input"]["fromTime"], 0);
+    assert_eq!(variables["input"]["toTime"], 0);
+    assert!(
+        options("1970-01-01T00:00:00.100001Z", "1970-01-01T00:00:00.1Z")
+            .unwrap_err()
+            .to_string()
+            .contains("before or equal")
+    );
+    let normalized = options("1969-12-31T23:59:59.999999999Z", "2016-12-31T23:59:60.25Z").unwrap();
+    let input = OvernightTransactionsInput::new("person-1", "sav-1", normalized).unwrap();
+    let variables = overnight_transactions_variables(&input);
+    assert_eq!(variables["input"]["fromTime"], -1);
+    assert_eq!(variables["input"]["toTime"], 1_483_228_799_i64);
+    assert!(
+        options("2024-01-01X00:00:00Z", "2025-01-01T00:00:00Z")
+            .unwrap_err()
+            .to_string()
+            .contains("field 'from_time' must be an ISO-8601 timestamp with timezone")
+    );
+}

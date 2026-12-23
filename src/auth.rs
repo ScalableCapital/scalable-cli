@@ -823,6 +823,7 @@ fn poll_device_token_once(
         request = request.header("DPoP", proof);
 
         let response = request.send().context("Failed polling token endpoint")?;
+        crate::transport_security::reject_redirect(response.status(), "Device Code token polling")?;
 
         if response.status().is_success() {
             let token: TokenResponse = response
@@ -1042,6 +1043,7 @@ mod tests {
     use super::*;
     use crate::config::AuthConfig;
     use crate::platform::dpop::DpopKeyMaterial;
+    use crate::transport_security::tests::redirect_response;
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use mockito::Matcher::PartialJson;
     use mockito::{Matcher, Mock, Server};
@@ -1568,6 +1570,94 @@ Avd7QBCxvqXU+7acaZ2xxaV4
             .unwrap()
             .expect("refresh expected");
         assert_eq!(refreshed.person_id, "p-1");
+    }
+
+    #[test]
+    fn device_login_rejects_redirects_before_nonce_or_poll_state_handling() {
+        for (path, action) in [
+            ("/oauth/device/code", "Device code request"),
+            ("/oauth/token", "Device Code token polling"),
+        ] {
+            for (status, method) in [(302, "GET"), (307, "POST"), (308, "POST"), (304, "GET")] {
+                let mut origin = Server::new();
+                let mut target = Server::new();
+                let unexpected = target.mock(method, Matcher::Any).expect(0).create();
+                let redirect = redirect_response(
+                    origin
+                        .mock("POST", path)
+                        .match_header("dpop", Matcher::Regex(".+".to_string())),
+                    &target,
+                    status,
+                )
+                .create();
+                let client = build_blocking_client_https_only_with_timeout(RUNTIME_HTTP_TIMEOUT)
+                    .expect("client");
+                let env_cfg = sample_env(origin.url());
+                let dpop = test_dpop();
+                let result = if path == "/oauth/token" {
+                    poll_device_token_once(&client, &env_cfg, "synthetic-device-code", &dpop)
+                        .map(|_| ())
+                } else {
+                    request_device_code(&client, &env_cfg, &dpop).map(|_| ())
+                };
+                let message = result.expect_err("redirect must fail login").to_string();
+                assert!(message.contains("redirect"), "{message}");
+                assert!(message.contains(action), "{message}");
+                assert!(message.contains(&status.to_string()), "{message}");
+                assert!(message.contains("HTTPS"), "{message}");
+                assert!(!message.contains("synthetic-"), "{message}");
+                redirect.assert();
+                unexpected.assert();
+            }
+        }
+    }
+
+    #[test]
+    fn logout_revocation_rejects_redirects_without_forwarding_credentials() {
+        let _lock = crate::lock_test_env();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _cfg_guard = EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().to_string());
+        ensure_runtime_dpop_key();
+        for path in ["/oauth/revoke", "/graphql"] {
+            for (status, method) in [(302, "GET"), (307, "POST"), (308, "POST")] {
+                let mut origin = Server::new();
+                let mut target = Server::new();
+                let unexpected = target.mock(method, Matcher::Any).expect(0).create();
+                let redirect = redirect_response(
+                    origin
+                        .mock("POST", path)
+                        .match_header("dpop", Matcher::Regex(".+".to_string())),
+                    &target,
+                    status,
+                )
+                .create();
+                let mut env_cfg = sample_env(origin.url());
+                env_cfg.graphql_url = format!("{}/graphql", origin.url());
+                let result = if path == "/oauth/revoke" {
+                    revoke_refresh_token_on_logout(
+                        &env_cfg,
+                        "synthetic-refresh-token",
+                        &runtime_dpop_options(),
+                    )
+                } else {
+                    revoke_access_token_on_logout(
+                        &env_cfg,
+                        "synthetic-access-token",
+                        None,
+                        &runtime_dpop_options(),
+                    )
+                };
+                let message = result
+                    .expect_err("redirect must fail revocation")
+                    .to_string();
+                assert!(message.contains("redirect"), "{message}");
+                assert!(message.contains(&status.to_string()), "{message}");
+                assert!(message.contains("HTTPS"), "{message}");
+                assert!(!message.contains("synthetic-"), "{message}");
+                redirect.assert();
+                unexpected.assert();
+            }
+        }
     }
 
     #[test]

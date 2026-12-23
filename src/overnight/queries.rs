@@ -1,6 +1,7 @@
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, FixedOffset};
 use serde_json::{Value, json};
+
+use crate::platform::timestamp::Timestamp;
 
 pub const DISCOVER_OVERNIGHT_ACCOUNTS_QUERY: &str = r#"
 query DiscoverOvernightAccounts($accountId: ID!) {
@@ -144,8 +145,8 @@ impl OvernightTransactionsOptions {
             cursor: normalize_optional_non_empty_string(cursor),
             type_filter,
             search_term: normalize_optional_non_empty_string(search_term),
-            from_time_seconds: from_time.map(|value| value.timestamp()),
-            to_time_seconds: to_time.map(|value| value.timestamp()),
+            from_time_seconds: from_time.map(|value| value.unix_timestamp()),
+            to_time_seconds: to_time.map(|value| value.unix_timestamp()),
         })
     }
 }
@@ -223,14 +224,14 @@ fn normalize_optional_non_empty_string(raw: Option<&str>) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn parse_iso_8601_timestamp(raw: &str, field: &str) -> Result<DateTime<FixedOffset>> {
+fn parse_iso_8601_timestamp(raw: &str, field: &str) -> Result<Timestamp> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(anyhow!(
             "Overnight input invalid: field '{field}' must be a non-empty ISO-8601 timestamp"
         ));
     }
-    DateTime::parse_from_rfc3339(trimmed).map_err(|_| {
+    Timestamp::parse(trimmed).ok_or_else(|| {
         anyhow!(
             "Overnight input invalid: field '{field}' must be an ISO-8601 timestamp with timezone"
         )

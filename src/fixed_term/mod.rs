@@ -1,7 +1,6 @@
 //! Fixed-term list/details: arguments, execution, response contracts, and presentation.
 
 use anyhow::{Error, Result};
-use chrono::DateTime;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
@@ -11,6 +10,7 @@ use crate::diagnostic::Diagnostic;
 use crate::graphql::execute_graphql;
 use crate::identity::session_refresh::execute_with_refresh_retry;
 use crate::platform::EXECUTABLE_NAME;
+use crate::platform::timestamp::Timestamp;
 use crate::session::SessionManager;
 
 #[derive(Debug, Args)]
@@ -326,7 +326,7 @@ fn timestamp(value: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     let raw = value.as_str().ok_or_else(|| invalid("timestamp"))?;
-    DateTime::parse_from_rfc3339(raw).map_err(|_| invalid("timestamp"))?;
+    Timestamp::parse(raw).ok_or_else(|| invalid("timestamp"))?;
     Ok(value.clone())
 }
 

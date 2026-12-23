@@ -1,5 +1,4 @@
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use crate::overnight::queries::{OvernightSummaryInput, OvernightTransactionsInput};
@@ -152,6 +151,7 @@ pub(crate) fn project_overnight_transactions_response(
                 "Overnight response invalid: missing account.savingsAccount.moreTransactions.transactions"
             )
         })?;
+    // Preserve the legacy upstream page count independently of returned items.
     let total = required_non_null_value(
         summaries.get("total"),
         "account.savingsAccount.moreTransactions.total",
@@ -237,10 +237,11 @@ fn epoch_seconds_value_or_null(value: &Value, path: &str) -> Result<Value> {
             let epoch_second = epoch_second.as_i64().ok_or_else(|| {
                 anyhow!("Overnight response invalid: invalid {path} (expected integer epochSecond)")
             })?;
-            let timestamp = DateTime::<Utc>::from_timestamp(epoch_second, 0).ok_or_else(|| {
-                anyhow!("Overnight response invalid: invalid {path} (unix epoch out of range)")
-            })?;
-            Ok(Value::String(timestamp.to_rfc3339()))
+            let timestamp = crate::platform::timestamp::format_epoch_seconds(epoch_second)
+                .ok_or_else(|| {
+                    anyhow!("Overnight response invalid: invalid {path} (unix epoch out of range)")
+                })?;
+            Ok(Value::String(timestamp))
         }
         None => Err(anyhow!("Overnight response invalid: missing {path}")),
     }

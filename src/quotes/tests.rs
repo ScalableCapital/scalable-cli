@@ -10,7 +10,11 @@ const SECURITY_A: &str = "ZZ1000000006";
 const SECURITY_B: &str = "ZZ2000000004";
 
 fn request(isins: &[&str]) -> Request {
-    Request::new(&isins.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+    Request::new(
+        &isins.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        QuoteSource::default(),
+    )
+    .unwrap()
 }
 
 fn instrument() -> Value {
@@ -48,48 +52,74 @@ fn input_is_atomic_normalized_ordered_and_bounded_by_distinct_count() {
     ] {
         let values = inputs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            crate::machine::classify_error(&Request::new(&values).unwrap_err()).code,
+            crate::machine::classify_error(
+                &Request::new(&values, QuoteSource::default()).unwrap_err()
+            )
+            .code,
             "invalid_input"
         );
     }
     let mut values = (0..MAX_QUOTE_ISINS).map(synthetic_isin).collect::<Vec<_>>();
-    assert_eq!(Request::new(&values).unwrap().isins.len(), MAX_QUOTE_ISINS);
+    assert_eq!(
+        Request::new(&values, QuoteSource::Seix)
+            .unwrap()
+            .isins
+            .len(),
+        MAX_QUOTE_ISINS
+    );
     values.extend(values.clone());
-    assert_eq!(Request::new(&values).unwrap().isins.len(), MAX_QUOTE_ISINS);
+    assert_eq!(
+        Request::new(&values, QuoteSource::Seix)
+            .unwrap()
+            .isins
+            .len(),
+        MAX_QUOTE_ISINS
+    );
     values.push(synthetic_isin(MAX_QUOTE_ISINS));
-    let error = Request::new(&values).unwrap_err();
+    let error = Request::new(&values, QuoteSource::Seix).unwrap_err();
     assert!(error.to_string().contains("101"));
     assert!(error.to_string().contains("100"));
 }
 
 #[test]
-fn projector_preserves_order_outcomes_and_staleness() {
-    let data = json!({"financialInstruments": {"items": [
-        {"isin": SECURITY_B, "name": "SECURITY_B", "type": "FUTURE_TYPE", "quoteTick": null}, instrument()
-    ]}});
-    let unknown = synthetic_isin(1);
-    let payload = project_value(&[SECURITY_A, &unknown, SECURITY_B], data).unwrap();
-    let output = json!(&payload);
-    assert_eq!(output["items"][0]["isin"], SECURITY_A);
-    assert_eq!(output["items"][0]["quote"]["is_outdated"], true);
-    assert_eq!(output["items"][0]["status"], "ok");
-    assert_eq!(
-        output["items"][1],
-        json!({"isin": unknown, "name": null,
-        "security_type": null, "status": "not_found", "quote": null})
-    );
-    assert_eq!(output["items"][2]["status"], "quote_unavailable");
-    assert_eq!(output["items"][2]["security_type"], "FUTURE_TYPE");
-    let lines = render(&payload).join("\n");
-    for expected in [
-        SECURITY_A,
-        "not_found",
-        "quote_unavailable",
-        "stale",
-        "225.10",
-        "2026-11-04T09:00:00Z",
-    ] {
-        assert!(lines.contains(expected), "missing {expected}: {lines}");
+fn projector_preserves_order_outcomes_and_backend_quote_flag() {
+    for is_outdated in [false, true] {
+        let mut available = instrument();
+        available["quoteTick"]["isOutdated"] = json!(is_outdated);
+        let data = json!({"financialInstruments": {"items": [
+            {"isin": SECURITY_B, "name": "SECURITY_B", "type": "FUTURE_TYPE", "quoteTick": null}, available
+        ]}});
+        let unknown = synthetic_isin(1);
+        let payload = project_value(&[SECURITY_A, &unknown, SECURITY_B], data).unwrap();
+        let output = json!(&payload);
+        assert_eq!(output["items"][0]["isin"], SECURITY_A);
+        assert_eq!(
+            output["items"][0]["quote"],
+            json!({
+                "venue": "MUNC", "mid_price": "225.15", "bid_price": "225.10",
+                "ask_price": "225.20", "currency": "EUR",
+                "timestamp_utc": "2026-11-04T09:00:00Z", "is_outdated": is_outdated
+            })
+        );
+        assert_eq!(output["items"][0]["status"], "ok");
+        assert_eq!(
+            output["items"][1],
+            json!({"isin": unknown, "name": null,
+                "security_type": null, "status": "not_found", "quote": null})
+        );
+        assert_eq!(output["items"][2]["status"], "quote_unavailable");
+        assert_eq!(output["items"][2]["security_type"], "FUTURE_TYPE");
+        assert_eq!(
+            render(&payload).join("\n"),
+            format!(
+                "isin: {SECURITY_A}\nname: Security A\nsecurity_type: STOCK\nstatus: ok\n\
+                 venue: MUNC\ncurrency: EUR\nmid_price: 225.15\nbid_price: 225.10\n\
+                 ask_price: 225.20\ntimestamp_utc: 2026-11-04T09:00:00Z\n\n\
+                 isin: {unknown}\nstatus: not_found (instrument not found)\n\n\
+                 isin: {SECURITY_B}\nname: SECURITY_B\nsecurity_type: FUTURE_TYPE\n\
+                 status: quote_unavailable (no quote available)"
+            )
+        );
     }
     let empty = project_value(
         &[SECURITY_A],
@@ -231,6 +261,7 @@ fn file_config() -> AppConfig {
             pkcs11: None,
         },
         trade_controls: None,
+        access_controls: None,
     }
 }
 
@@ -265,8 +296,9 @@ impl Drop for ConfigDirGuard {
     }
 }
 
-#[test]
-fn batch_dispatch_preserves_raw_prices_without_portfolio_context() {
+fn with_quote_server(
+    test: impl FnOnce(&mut Server, &AppConfig, &mut SessionManager, &std::path::Path),
+) {
     use crate::session::{LoginSource, Session, SessionMode, StoredSession};
     let _lock = crate::lock_test_env();
     let dir = tempfile::tempdir().unwrap();
@@ -303,67 +335,149 @@ fn batch_dispatch_preserves_raw_prices_without_portfolio_context() {
         },
     };
     sessions.save_active(&stored).unwrap();
-    // Hand-written wire JSON prevents a Value/f64 fixture from concealing rounding.
-    let raw = r#"{"data":{"financialInstruments":{"items":[{"isin":"ZZ1000000006","name":"Security A","type":"STOCK","quoteTick":{"isin":"ZZ1000000006","venue":"MUNC","midPrice":12345678901234567890.1234567890123456789,"bidPrice":1e-1000,"askPrice":"+0001.2300E+09","currency":"EUR","timestampUtc":{"time":"2026-11-04T09:00:00Z"},"isOutdated":false}}]}}}"#;
-    for context in [
-        None,
-        Some("invalid JSON context"),
-        Some(r#"{"portfolio_id":"stale"}"#),
-    ] {
-        if let Some(context) = context {
-            std::fs::write(dir.path().join("broker_context.json"), context).unwrap();
-        }
-        let mock = server.mock("POST", "/")
-            .match_header("authorization", "DPoP test-token")
-            .match_header("dpop", Matcher::Regex("^.+\\..+\\..+$".into()))
-            .match_body(Matcher::Json(json!({"query": QUERY, "operation_name": "Quotes", "variables": {"isins": [SECURITY_A, SECURITY_B]}})))
-            .with_header("content-type", "application/json").with_body(raw).expect(1).create();
-        let cli = crate::cli::Cli::parse_from([
-            "sc", "quotes", "--isin", SECURITY_A, "--isin", SECURITY_B, "--json",
-        ]);
-        let command = crate::normalize_command(cli.command).unwrap();
-        assert!(
-            crate::execution_context::ExecutionContext::from_command(&command)
-                .requests_machine_output()
-        );
-        let payload = crate::run_machine_command(command, &config, &mut sessions).unwrap();
-        assert_eq!(
-            payload["items"][0]["quote"]["mid_price"],
-            "12345678901234567890.1234567890123456789"
-        );
-        assert_eq!(payload["items"][0]["quote"]["bid_price"], "1e-1000");
-        assert_eq!(payload["items"][0]["quote"]["ask_price"], "+0001.2300E+09");
-        assert_eq!(payload["items"][1]["status"], "not_found");
-        mock.assert();
-    }
-    // Human root dispatch uses the same authenticated executor and one batch.
-    let human = server
-        .mock("POST", "/")
-        .match_body(Matcher::PartialJson(json!({"operation_name": "Quotes"})))
-        .with_header("content-type", "application/json")
-        .with_body(raw)
-        .expect(1)
-        .create();
-    crate::run_human_command(
-        crate::cli::Commands::Quotes(Args::try_parse_for_test(SECURITY_A)),
-        &config,
-        &mut sessions,
-    )
-    .unwrap();
-    human.assert();
+    test(&mut server, &config, &mut sessions, dir.path());
+}
 
-    let malformed = server
-        .mock("POST", "/")
-        .with_header("content-type", "application/json")
-        .with_body(r#"{"data":{"financialInstruments":{"items":[{"isin":"bad"}]}}}"#)
-        .expect(1)
-        .create();
-    let error = execute(Args::try_parse_for_test(SECURITY_A), &config, &mut sessions).unwrap_err();
-    assert_eq!(
-        crate::machine::classify_error(&error).code,
-        "quotes_response_invalid"
-    );
-    malformed.assert();
+#[test]
+fn explicit_sources_apply_to_one_deduplicated_batch_without_fallback() {
+    with_quote_server(|server, config, sessions, _| {
+        let mut requests = Vec::new();
+        for (input, expected) in [
+            ("consolidated", "CONSOLIDATED"),
+            ("gettex", "MUNC"),
+            ("mUnC", "MUNC"),
+            ("EiX", "SEIX"),
+            ("SEIX", "SEIX"),
+            ("vestima", "XVES"),
+            ("XVES", "XVES"),
+        ] {
+            let mut available = instrument();
+            let venue = if expected == "CONSOLIDATED" {
+                "MUNC"
+            } else {
+                expected
+            };
+            available["quoteTick"]["venue"] = json!(venue);
+            let response = json!({"data": {"financialInstruments": {"items": [
+                available,
+                {"isin": SECURITY_B, "name": "Security B", "type": "STOCK", "quoteTick": null}
+            ]}}});
+            let mock = server
+                .mock("POST", "/")
+                .match_body(Matcher::AllOf(vec![
+                    Matcher::Regex(r"\$quoteSource:\s*MarketDataSource!".into()),
+                    Matcher::Regex(r"quoteTick\(source:\s*\$quoteSource\)".into()),
+                    Matcher::Json(json!({
+                        "query": QUERY, "operation_name": "Quotes",
+                        "variables": {"isins": [SECURITY_B, SECURITY_A], "quoteSource": expected}
+                    })),
+                ]))
+                .with_body(response.to_string())
+                .expect(1)
+                .create();
+            requests.push(mock);
+            let cli = crate::cli::Cli::parse_from([
+                "sc",
+                "quotes",
+                "--isin",
+                &format!("{SECURITY_B},{SECURITY_A}"),
+                "--isin",
+                SECURITY_B,
+                "--quote-source",
+                input,
+                "--json",
+            ]);
+            let payload = crate::run_machine_command(cli.command, config, sessions).unwrap();
+            assert_eq!(payload["requested_quote_source"], expected);
+            let items = payload["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0]["isin"], SECURITY_B);
+            assert_eq!(items[0]["status"], "quote_unavailable");
+            assert_eq!(items[0]["quote"], Value::Null);
+            assert_eq!(items[1]["isin"], SECURITY_A);
+            assert_eq!(items[1]["quote"]["venue"], venue);
+        }
+        // A fallback to a previously requested source would increment its count.
+        for request in requests {
+            request.assert();
+        }
+    });
+}
+
+#[test]
+fn batch_dispatch_preserves_raw_prices_without_portfolio_context() {
+    with_quote_server(|server, config, sessions, dir| {
+        // Hand-written wire JSON prevents a Value/f64 fixture from concealing rounding.
+        let raw = r#"{"data":{"financialInstruments":{"items":[{"isin":"ZZ1000000006","name":"Security A","type":"STOCK","quoteTick":{"isin":"ZZ1000000006","venue":"MUNC","midPrice":12345678901234567890.1234567890123456789,"bidPrice":1e-1000,"askPrice":"+0001.2300E+09","currency":"EUR","timestampUtc":{"time":"2026-11-04T09:00:00Z"},"isOutdated":false}}]}}}"#;
+        for context in [
+            None,
+            Some("invalid JSON context"),
+            Some(r#"{"portfolio_id":"stale"}"#),
+        ] {
+            if let Some(context) = context {
+                std::fs::write(dir.join("broker_context.json"), context).unwrap();
+            }
+            let mock = server
+                .mock("POST", "/")
+                .match_header("authorization", "DPoP test-token")
+                .match_header("dpop", Matcher::Regex("^.+\\..+\\..+$".into()))
+                .match_body(Matcher::Json(json!({
+                    "query": QUERY, "operation_name": "Quotes",
+                    "variables": {"isins": [SECURITY_A, SECURITY_B], "quoteSource": "CONSOLIDATED"}
+                })))
+                .with_header("content-type", "application/json")
+                .with_body(raw)
+                .expect(1)
+                .create();
+            let cli = crate::cli::Cli::parse_from([
+                "sc", "quotes", "--isin", SECURITY_A, "--isin", SECURITY_B, "--json",
+            ]);
+            let command = crate::normalize_command(cli.command).unwrap();
+            assert!(
+                crate::execution_context::ExecutionContext::from_command(&command)
+                    .requests_machine_output()
+            );
+            let payload = crate::run_machine_command(command, config, sessions).unwrap();
+            assert_eq!(payload["requested_quote_source"], "CONSOLIDATED");
+            assert_eq!(payload["items"][0]["quote"]["venue"], "MUNC");
+            assert_eq!(
+                payload["items"][0]["quote"]["mid_price"],
+                "12345678901234567890.1234567890123456789"
+            );
+            assert_eq!(payload["items"][0]["quote"]["bid_price"], "1e-1000");
+            assert_eq!(payload["items"][0]["quote"]["ask_price"], "+0001.2300E+09");
+            assert_eq!(payload["items"][1]["status"], "not_found");
+            mock.assert();
+        }
+        // Human root dispatch uses the same authenticated executor and one batch.
+        let human = server
+            .mock("POST", "/")
+            .match_body(Matcher::PartialJson(json!({"operation_name": "Quotes"})))
+            .with_header("content-type", "application/json")
+            .with_body(raw)
+            .expect(1)
+            .create();
+        crate::run_human_command(
+            crate::cli::Commands::Quotes(Args::try_parse_for_test(SECURITY_A)),
+            config,
+            sessions,
+        )
+        .unwrap();
+        human.assert();
+
+        let malformed = server
+            .mock("POST", "/")
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"data":{"financialInstruments":{"items":[{"isin":"bad"}]}}}"#)
+            .expect(1)
+            .create();
+        let error = execute(Args::try_parse_for_test(SECURITY_A), config, sessions).unwrap_err();
+        assert_eq!(
+            crate::machine::classify_error(&error).code,
+            "quotes_response_invalid"
+        );
+        malformed.assert();
+    });
 }
 
 impl Args {

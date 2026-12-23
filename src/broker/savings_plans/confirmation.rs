@@ -25,7 +25,7 @@ pub(crate) struct SavingsPlanConfirmation {
     pub(crate) snapshot: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UnknownSavingsPlanSubmission {
     pub(crate) env: String,
     pub(crate) account_id: String,
@@ -40,7 +40,7 @@ pub(crate) struct SavingsPlanSubmissionInspection {
     pub(crate) cleared_unknown_submission_gate: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SubmissionStarted {
     confirmation_id: String,
     env: String,
@@ -67,6 +67,8 @@ enum ConfirmationState {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ConfirmationStore {
+    #[serde(default)]
+    generation: Option<String>,
     state: Option<ConfirmationState>,
 }
 
@@ -89,6 +91,7 @@ pub(crate) fn store_pending(confirmation: SavingsPlanConfirmation) -> Result<()>
         Some(ConfirmationState::Pending(_)) | Some(ConfirmationState::Consumed(_)) | None => {}
     }
     save_store(&ConfirmationStore {
+        generation: None,
         state: Some(ConfirmationState::Pending(confirmation)),
     })
 }
@@ -203,6 +206,7 @@ pub(crate) fn start_submission(
             started_at_epoch: now_epoch,
         };
         save_store(&ConfirmationStore {
+            generation: None,
             state: Some(ConfirmationState::SubmissionStarted(started)),
         })?;
         confirmation
@@ -224,6 +228,7 @@ pub(crate) fn finalize_consumed(
     let store = load_store()?;
     ensure_submission_started(&store, &confirmation_id)?;
     save_store(&ConfirmationStore {
+        generation: None,
         state: Some(ConfirmationState::Consumed(ConsumedConfirmation {
             confirmation_id,
             consumed_at_epoch: now_epoch,
@@ -244,6 +249,7 @@ pub(crate) fn finalize_unknown(
             if current.confirmation_id == confirmation_id =>
         {
             save_store(&ConfirmationStore {
+                generation: None,
                 state: Some(ConfirmationState::Unknown(marker)),
             })
         }
@@ -267,95 +273,111 @@ pub(crate) fn clear_on_logout() -> Result<()> {
     }
 }
 
-pub(crate) fn inspect_and_clear_matching(
-    env: &str,
-    account_id: &str,
-    portfolio_id: &str,
-) -> Result<Option<SavingsPlanSubmissionInspection>> {
-    let observed = {
-        let _lock = StoreLock::acquire()?;
-        let store = load_store()?;
-        match store.state {
-            Some(ConfirmationState::Unknown(marker))
-                if matches_marker(&marker, env, account_id, portfolio_id) =>
-            {
-                Some(InspectionCandidate::Unknown(marker))
-            }
-            Some(ConfirmationState::SubmissionStarted(started))
-                if matches_started(&started, env, account_id, portfolio_id) =>
-            {
-                Some(InspectionCandidate::SubmissionStarted(started))
-            }
-            Some(ConfirmationState::Unknown(_))
-            | Some(ConfirmationState::SubmissionStarted(_))
-            | Some(ConfirmationState::Pending(_))
-            | Some(ConfirmationState::Consumed(_))
-            | None => None,
-        }
-    };
+/// A list may reconcile only the inactive record observed before its request.
+/// No file locks are retained while the backend request is in flight.
+pub(crate) struct SavingsPlanInspectionCandidate {
+    generation: String,
+    state: InspectionState,
+    eligible: bool,
+}
 
-    let Some(observed) = observed else {
-        return Ok(None);
-    };
-    match observed {
-        InspectionCandidate::Unknown(marker) => {
-            let Some(_active_guard) = ActiveSubmissionGuard::try_acquire()? else {
-                return Ok(Some(SavingsPlanSubmissionInspection {
-                    marker,
-                    cleared_unknown_submission_gate: false,
-                }));
-            };
-            let _lock = StoreLock::acquire()?;
-            let store = load_store()?;
-            match store.state {
-                Some(ConfirmationState::Unknown(current))
-                    if matches_marker(&current, env, account_id, portfolio_id) =>
-                {
-                    save_store(&ConfirmationStore::default())?;
-                    Ok(Some(SavingsPlanSubmissionInspection {
-                        marker: current,
-                        cleared_unknown_submission_gate: true,
-                    }))
-                }
-                _ => Ok(None),
+#[derive(PartialEq, Eq)]
+enum InspectionState {
+    Unknown(UnknownSavingsPlanSubmission),
+    SubmissionStarted(SubmissionStarted),
+}
+
+impl InspectionState {
+    fn from_store(store: &ConfirmationStore) -> Option<Self> {
+        match &store.state {
+            Some(ConfirmationState::Unknown(marker)) => Some(Self::Unknown(marker.clone())),
+            Some(ConfirmationState::SubmissionStarted(started)) => {
+                Some(Self::SubmissionStarted(started.clone()))
             }
+            _ => None,
         }
-        InspectionCandidate::SubmissionStarted(started) => {
-            let Some(_guard) = SubmissionGuard::try_acquire(&started.confirmation_id)? else {
-                return Ok(Some(SavingsPlanSubmissionInspection {
-                    marker: unknown_marker_from_started(&started),
-                    cleared_unknown_submission_gate: false,
-                }));
-            };
-            let Some(_active_guard) = ActiveSubmissionGuard::try_acquire()? else {
-                return Ok(Some(SavingsPlanSubmissionInspection {
-                    marker: unknown_marker_from_started(&started),
-                    cleared_unknown_submission_gate: false,
-                }));
-            };
-            let _lock = StoreLock::acquire()?;
-            let store = load_store()?;
-            match store.state {
-                Some(ConfirmationState::SubmissionStarted(current))
-                    if current.confirmation_id == started.confirmation_id
-                        && matches_started(&current, env, account_id, portfolio_id) =>
-                {
-                    let marker = unknown_marker_from_started(&current);
-                    save_store(&ConfirmationStore::default())?;
-                    Ok(Some(SavingsPlanSubmissionInspection {
-                        marker,
-                        cleared_unknown_submission_gate: true,
-                    }))
-                }
-                _ => Ok(None),
-            }
+    }
+
+    fn marker(&self) -> UnknownSavingsPlanSubmission {
+        match self {
+            Self::Unknown(marker) => marker.clone(),
+            Self::SubmissionStarted(started) => unknown_marker_from_started(started),
         }
+    }
+
+    fn try_guards(&self) -> Result<Option<(Option<SubmissionGuard>, ActiveSubmissionGuard)>> {
+        // Match submission lock ordering: confirmation, active submission, store.
+        let submission = if let Self::SubmissionStarted(started) = self {
+            let Some(guard) = SubmissionGuard::try_acquire(&started.confirmation_id)? else {
+                return Ok(None);
+            };
+            Some(guard)
+        } else {
+            None
+        };
+        Ok(ActiveSubmissionGuard::try_acquire()?.map(|active| (submission, active)))
     }
 }
 
-enum InspectionCandidate {
-    Unknown(UnknownSavingsPlanSubmission),
-    SubmissionStarted(SubmissionStarted),
+impl SavingsPlanInspectionCandidate {
+    fn matches_store(&self, store: &ConfirmationStore) -> bool {
+        store.generation.as_deref() == Some(self.generation.as_str())
+            && InspectionState::from_store(store).as_ref() == Some(&self.state)
+    }
+
+    /// Call only after the list request and projection both succeed.
+    pub(crate) fn complete(self) -> Result<SavingsPlanSubmissionInspection> {
+        let mut inspection = SavingsPlanSubmissionInspection {
+            marker: self.state.marker(),
+            cleared_unknown_submission_gate: false,
+        };
+        if !self.eligible {
+            return Ok(inspection);
+        }
+        let Some(_guards) = self.state.try_guards()? else {
+            return Ok(inspection);
+        };
+        let _lock = StoreLock::acquire()?;
+        if self.matches_store(&load_store()?) {
+            save_store(&ConfirmationStore::default())?;
+            inspection.cleared_unknown_submission_gate = true;
+        }
+        // Metadata describes the pre-request observation, never a replacement record.
+        Ok(inspection)
+    }
+}
+
+pub(crate) fn begin_matching_inspection(
+    env: &str,
+    account_id: &str,
+    portfolio_id: &str,
+) -> Result<Option<SavingsPlanInspectionCandidate>> {
+    let mut candidate = {
+        let _lock = StoreLock::acquire()?;
+        let mut store = load_store()?;
+        let Some(state) = InspectionState::from_store(&store) else {
+            return Ok(None);
+        };
+        if !matches_marker(&state.marker(), env, account_id, portfolio_id) {
+            return Ok(None);
+        }
+        // Older records have no generation. Assign one once under the store lock
+        // so parallel readers cannot confuse a replacement with this record.
+        if store.generation.is_none() {
+            store.generation = Some(new_generation());
+            persist_store(&store)?;
+        }
+        SavingsPlanInspectionCandidate {
+            generation: store.generation.expect("generation assigned above"),
+            state,
+            eligible: false,
+        }
+    };
+    if let Some(_guards) = candidate.state.try_guards()? {
+        let _lock = StoreLock::acquire()?;
+        candidate.eligible = candidate.matches_store(&load_store()?);
+    }
+    Ok(Some(candidate))
 }
 
 fn start_state_error(confirmation_id: &str) -> Result<StartedSavingsPlanSubmission> {
@@ -374,6 +396,7 @@ fn mark_started_as_unknown(confirmation_id: &str, now_epoch: i64) -> Result<()> 
         return Ok(());
     }
     save_store(&ConfirmationStore {
+        generation: None,
         state: Some(ConfirmationState::Unknown(UnknownSavingsPlanSubmission {
             env: started.env,
             account_id: started.account_id,
@@ -430,15 +453,6 @@ fn matches_marker(
     portfolio_id: &str,
 ) -> bool {
     marker.env == env && marker.account_id == account_id && marker.portfolio_id == portfolio_id
-}
-
-fn matches_started(
-    started: &SubmissionStarted,
-    env: &str,
-    account_id: &str,
-    portfolio_id: &str,
-) -> bool {
-    started.env == env && started.account_id == account_id && started.portfolio_id == portfolio_id
 }
 
 fn validate_confirmation(confirmation: &SavingsPlanConfirmation) -> Result<()> {
@@ -501,7 +515,18 @@ fn load_store() -> Result<ConfirmationStore> {
     Ok(store)
 }
 
+fn new_generation() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
 fn save_store(store: &ConfirmationStore) -> Result<()> {
+    persist_store(&ConfirmationStore {
+        generation: Some(new_generation()),
+        state: store.state.clone(),
+    })
+}
+
+fn persist_store(store: &ConfirmationStore) -> Result<()> {
     let path = confirmation_file_path()?;
     let serialized = serde_json::to_string_pretty(store)?;
     write_private_file_atomic(&path, serialized.as_bytes()).with_context(|| {
@@ -679,6 +704,16 @@ mod tests {
         assert_eq!(std::env::var("SC_CONFIG_DIR").ok(), previous);
     }
 
+    fn inspect_and_clear_matching(
+        env: &str,
+        account_id: &str,
+        portfolio_id: &str,
+    ) -> Result<Option<SavingsPlanSubmissionInspection>> {
+        begin_matching_inspection(env, account_id, portfolio_id)?
+            .map(SavingsPlanInspectionCandidate::complete)
+            .transpose()
+    }
+
     fn sample_confirmation(id: &str) -> SavingsPlanConfirmation {
         let snapshot = serde_json::json!({"costs": {"entry": null}});
         SavingsPlanConfirmation {
@@ -717,7 +752,7 @@ mod tests {
                 .args([
                     "--ignored",
                     "--exact",
-                    "savings_plan_confirmation::tests::probe_confirmation_lock_in_child",
+                    "broker::savings_plans::confirmation::tests::probe_confirmation_lock_in_child",
                 ])
                 .env("SC_TEST_LOCK_PATH", &path)
                 .env("SC_TEST_LOCK_EXPECTED", expected)
@@ -838,6 +873,102 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("SAVINGS_PLAN_CONFIRMATION_CORRUPT:")
+        );
+    }
+    #[test]
+    fn active_writer_at_completion_cannot_clear_unchanged_record() {
+        let (_temp, _guard) = setup();
+        let pending = sample_confirmation("scsp1_unchanged");
+        let checksum = pending.snapshot_checksum.clone();
+        store_pending(pending).expect("pending");
+        let started = start_submission("scsp1_unchanged", &checksum, 200).expect("start");
+        finalize_unknown(&started, 201).expect("unknown");
+        drop(started);
+        let candidate = begin_matching_inspection("dev", "account-1", "portfolio-1")
+            .expect("begin")
+            .expect("candidate");
+        let writer = ActiveSubmissionGuard::try_acquire()
+            .expect("lock")
+            .expect("writer guard");
+        let inspection = candidate.complete().expect("complete");
+        assert!(!inspection.cleared_unknown_submission_gate);
+        assert!(assert_preview_allowed().is_err());
+        drop(writer);
+        assert!(
+            inspect_and_clear_matching("dev", "account-1", "portfolio-1")
+                .expect("fresh inspection")
+                .expect("marker")
+                .cleared_unknown_submission_gate
+        );
+    }
+
+    #[test]
+    fn legacy_unresolved_records_gain_stable_generation_and_recover() {
+        for state in ["unknown", "submission_started"] {
+            let (_temp, _guard) = setup();
+            let pending = sample_confirmation("scsp1_legacy");
+            let checksum = pending.snapshot_checksum.clone();
+            store_pending(pending).expect("pending");
+            let started = start_submission("scsp1_legacy", &checksum, 200).expect("start");
+            if state == "unknown" {
+                finalize_unknown(&started, 201).expect("unknown");
+            }
+            drop(started);
+            let path = confirmation_file_path().expect("path");
+            let mut legacy: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            legacy.as_object_mut().unwrap().remove("generation");
+            fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            clear_on_logout().expect("logout retains legacy gate");
+            let first = begin_matching_inspection("dev", "account-1", "portfolio-1")
+                .unwrap()
+                .unwrap();
+            let second = begin_matching_inspection("dev", "account-1", "portfolio-1")
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.generation, second.generation);
+            assert_eq!(first.generation.len(), 32);
+            assert!(first.complete().unwrap().cleared_unknown_submission_gate);
+            // An overlapping inspection cannot claim to have cleared it again.
+            assert!(!second.complete().unwrap().cleared_unknown_submission_gate);
+            assert_preview_allowed().expect("legacy gate recovered");
+        }
+    }
+
+    #[test]
+    fn inspection_requires_all_scope_fields_and_preserves_single_use_confirmation() {
+        let (_temp, _guard) = setup();
+        let pending = sample_confirmation("scsp1_scoped");
+        let checksum = pending.snapshot_checksum.clone();
+        store_pending(pending).expect("pending");
+        let started = start_submission("scsp1_scoped", &checksum, 200).expect("start");
+        finalize_unknown(&started, 201).expect("unknown");
+        drop(started);
+        for (env, account, portfolio) in [
+            ("prod", "account-1", "portfolio-1"),
+            ("dev", "account-2", "portfolio-1"),
+            ("dev", "account-1", "portfolio-2"),
+        ] {
+            assert!(
+                begin_matching_inspection(env, account, portfolio)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(assert_preview_allowed().is_err());
+        }
+        inspect_and_clear_matching("dev", "account-1", "portfolio-1").unwrap();
+        assert!(start_submission("scsp1_scoped", &checksum, 202).is_err());
+        let pending = sample_confirmation("scsp1_consumed");
+        let checksum = pending.snapshot_checksum.clone();
+        store_pending(pending).expect("new preview");
+        let started = start_submission("scsp1_consumed", &checksum, 203).unwrap();
+        finalize_consumed(&started, 204).expect("consume once");
+        drop(started);
+        assert!(
+            load_pending("scsp1_consumed", 205)
+                .unwrap_err()
+                .to_string()
+                .starts_with("SAVINGS_PLAN_CONFIRMATION_ALREADY_USED:")
         );
     }
 }

@@ -15,6 +15,7 @@ available flags. Use `--json` for scripts and integrations.
 - [Overnight savings](#overnight-savings)
 - [Fixed-Term savings](#fixed-term-savings)
 - [Wealth portfolios and valuation](#wealth-portfolios-and-valuation)
+- [Retirement overview](#retirement-overview)
 - [Watchlist, alerts and savings plans](#watchlist-alerts-and-savings-plans)
 - [Trading](#trading)
 - [Trade submission recovery](#recovering-from-a-failed-submission)
@@ -49,15 +50,40 @@ changing the saved context. The result reports `none_available`,
 
 ```bash
 sc quotes --isin US0378331005,IE00B4L5Y983 --json
+sc quotes --isin US0378331005 --isin IE00B4L5Y983 --quote-source gettex
 ```
 
-Consolidated snapshots require login but no portfolio selection. Accepts up to
-**100 distinct ISINs**, comma-separated or through repeated `--isin`. Results
-are deduplicated in first-seen order.
+`sc quotes` requires login but no portfolio selection. Pass up to **100 distinct ISINs**
+using commas or repeated `--isin` flags. Each ISIN appears once, in first-seen
+order. `--quote-source` applies to the entire batch.
 
-JSON results use a `data.items` array with per-item status `ok`, `not_found`
-or `quote_unavailable`. Prices are decimal strings. Check `quote.is_outdated`
-for staleness. Use `sc broker quote` for portfolio-aware performance.
+JSON reports `data.requested_quote_source` and a status per entry in `data.items`:
+`ok`, `not_found` (unknown ISIN), or `quote_unavailable` (no quote from that
+source). Prices are decimal strings. Check `quote.venue` for the actual venue.
+Use `sc broker quote` for portfolio-aware performance.
+
+`quote.is_outdated` passes through the backend flag unchanged. It follows
+trading-calendar rules: quotes from the current or previous trading day can have
+`is_outdated: false`, subject to trading-day and overnight checks. It does not
+guarantee a maximum quote age. Use `quote.timestamp_utc` to assess quote age.
+
+The same semantics apply to `quote_is_outdated` in `sc broker quote`, `holdings`,
+`watchlist`, and `search` (use `quote_timestamp_utc` for age), and to
+`market_quote.is_outdated` in order previews (use `market_quote.timestamp_utc`).
+
+`sc broker quote --isin <ISIN>` fails for an unknown instrument with
+`broker_instrument_not_found` in JSON output and exit code `10`. A known
+instrument without an available quote still succeeds with null quote fields.
+Lookup failures and invalid backend responses are errors, not not-found results.
+
+### Quote sources
+
+`--quote-source` accepts `consolidated` (default), `gettex`/`MUNC`, `eix`/`SEIX`,
+and `vestima`/`XVES`, case-insensitively. The CLI never substitutes another source.
+
+Use it with `sc quotes` or these `sc broker` commands: `quote`, `holdings`,
+`watchlist` (listing), `candlesticks`, and `performance-matrix`.
+`sc broker search` always uses consolidated quotes.
 
 ## Portfolio and market data
 
@@ -92,10 +118,18 @@ separation: broker activity is in `items`, while crypto activity and its
 independent pagination cursor are in `crypto.items` and `crypto.cursor`.
 `--isin` selects securities only; `--crypto-ticker` selects crypto only. With
 both filters, each stream returns its matching instrument. Without either,
-both streams are included.
+both streams are included. Crypto supports a subset of transaction types and
+statuses. If none of the selected types or statuses apply to crypto,
+`crypto.items` is empty. Reinvestment filters select securities activity.
 Continue each stream with `--cursor` or `--crypto-cursor` while preserving the
 same filters. Transaction lists and details do not include document links.
 View transaction documents in the Scalable app.
+
+For `sc broker transaction details --transaction-id <TRANSACTION_ID> --json`,
+prefer `result.history[].timestamp_utc` when interpreting event times. It is an
+RFC 3339 timestamp in UTC ending in `Z`, or `null` when an unambiguous instant
+is unavailable. The existing `timestamp` retains the original value and may
+omit a timezone; do not assume it is UTC.
 
 `sc broker chart --timeframe <TIMEFRAME>` returns historical portfolio valuation
 and monetary absolute return. It uses your saved broker context or the sole
@@ -121,10 +155,10 @@ For cash and buying power, see [Cash and buying power](#cash-and-buying-power).
 
 Use `sc broker performance-matrix --isin US0378331005` to get monthly,
 quarterly and yearly performance. Select one group with
-`--granularity monthly|quarterly|yearly`, or select a quote source with
-`--quote-source` (default: consolidated). Each entry contains its year,
-its month or quarter where applicable, and absolute and relative performance
-as decimal strings. The matrix currency applies to absolute values. Relative
+`--granularity monthly|quarterly|yearly` or choose a [quote source](#quote-sources).
+Each entry contains its year, its month or quarter where applicable, and
+absolute and relative performance as decimal strings. The matrix currency
+applies to absolute values. Relative
 performance is a ratio: `0.05` means a 5% gain. Completed periods use their
 calendar-end close; the current month, quarter, or year uses the latest
 available quote and is not a final period return.
@@ -136,15 +170,14 @@ or correcting candles. Supported timeframes are `intraday`, `two_days`,
 `one_week`, `one_month`, `three_months`, `six_months`, `year_to_date`, `one_year`,
 and `max`.
 
-`--quote-source` accepts `consolidated` (the default), `gettex`/`MUNC`,
-`eix`/`SEIX`, and `vestima`/`XVES`, case-insensitively. Availability varies by
-source, security, and timeframe. The command never substitutes another source.
+Availability varies by [quote source](#quote-sources), security, and timeframe.
 Empty history in a present series returns `candlesticks: []`. Missing or
 malformed series report `broker_response_invalid`.
 
-`sc broker holdings`, `sc broker quote`, and `sc broker watchlist` (listing)
-support the same `--quote-source` options and default. `sc broker search`
-always uses consolidated quotes.
+`--include-year-to-date` on holdings, watchlist listing, or search adds
+`quote_performances` (`YEAR_TO_DATE` market return) and `quote_performance_date`.
+`performance` is a ratio (`0.05` = 5%); `simple_absolute_return` uses
+`quote_currency`. Unavailable returns use `[]`; unavailable dates use `null`.
 
 `sc broker order-venues` lists the supported venues currently enabled for the
 resolved portfolio. Its `venue` values (`gettex`, `xetra`, or `eix`) are valid
@@ -188,6 +221,17 @@ underlying ISIN. The selected derivative ISIN can then be quoted with
 `sc broker quote --isin ...`. The CLI also verifies trade buy phase-1 input
 acceptance for derivative-style ISINs.
 
+### Transaction pagination and counts
+
+For Broker and Overnight transaction results (`data.result` with `--json`),
+`count` is the number of items returned by the CLI. `total` is the legacy,
+deprecated upstream page count, preserved unchanged; it is **not** an all-pages
+count. `count` and `total` may differ; the same applies to `crypto.count` and `crypto.total`.
+
+Follow `cursor` with `--cursor` until `null`, keeping the same account and filters.
+Broker securities and crypto paginate independently: follow `crypto.cursor` with
+`--crypto-cursor` for crypto. Do not infer completion from `total` or page length.
+
 ## Cash and buying power
 
 ```bash
@@ -225,6 +269,8 @@ account is accessible. Otherwise, provide `--savings-account-id`.
 `sc overnight transactions` lists the deposits, withdrawals, interest, and
 other cash transactions for the selected overnight account. It supports cursor
 pagination, repeatable `--type-filter`, text search, and time-window filters.
+See [Transaction pagination and counts](#transaction-pagination-and-counts)
+for `count`, deprecated `total`, and cursor continuation rules.
 Transaction documents are available in the Scalable app and are not exposed by
 the CLI. Run `sc overnight transactions --help` for all available filters.
 
@@ -259,6 +305,7 @@ sc broker watchlist remove --isin US0378331005
 sc broker price-alerts --active-only
 sc broker price-alerts add --isin US0378331005 --price 180.00
 sc broker price-alerts add --ticker BTC --price 45000.00
+sc broker price-alerts update --alert-id <ALERT_ID> --price 185.00
 sc broker price-alerts remove --alert-id <ALERT_ID>
 sc broker savings-plans
 sc broker savings-plans config --isin US0378331005
@@ -268,6 +315,10 @@ sc broker savings-plans add --isin US0378331005 --amount 100
 sc broker savings-plans add --isin US0378331005 --amount 100 --confirm <CONFIRMATION_ID>
 sc broker savings-plans remove --isin US0378331005
 ```
+
+Price-alert updates preserve the alert ID and work for security and crypto alerts.
+Updating an inactive alert reactivates it; `--price` is always required, even to
+reuse the same target price. Reactivation is subject to active-alert limits.
 
 Savings-plan additions and updates are intentionally two-step. Phase 1 returns
 the full ex-ante cost disclosure calculated for `SEIX`, together with a
@@ -285,8 +336,11 @@ selected day.
 
 If phase 2 has an unknown outcome, do not retry it. Run
 `sc broker savings-plans` for the same account and portfolio to inspect the
-result. Only that successful list clears the local safety gate for a later,
-deliberately new preview.
+result. Start the list after the submission has ended. A successful list,
+including an empty list, clears the local safety gate only if the same unresolved
+submission remains unchanged and is inactive when the list starts and completes.
+A list started before or during submission cannot clear its gate; run a fresh
+list before creating a deliberately new preview.
 
 ## Trading
 
@@ -310,12 +364,79 @@ sc broker trade buy --isin US0378331005 --shares 2 --order-type market \
   --confirm <CONFIRMATION_ID>
 ```
 
+Use `--portfolio-id` on buy or sell to choose a supported personal portfolio for
+that order without changing the saved Broker context. Repeat the same option in
+the confirmation command:
+
+```bash
+sc broker trade buy --portfolio-id <PORTFOLIO_ID> --isin US0378331005 --amount 500
+# After reviewing the preview and receiving separate client confirmation:
+sc broker trade buy --portfolio-id <PORTFOLIO_ID> --isin US0378331005 --amount 500 \
+  --confirm <CONFIRMATION_ID>
+```
+
+Confirmation must repeat the portfolio option used for the preview. To target a
+different portfolio, request a new preview. Without `--portfolio-id`, the saved
+context and automatic portfolio selection work as usual.
+
 If phase 1 explicitly requires acknowledgement of an appropriateness warning for
 the buy order, set `--acknowledge-appropriateness-warning` only after reviewing
 the warning and confirming that you understand the risks and want to proceed.
 
-Buy orders require exactly one sizing input: `--amount` or `--shares`. Buy-side
-share input currently accepts whole shares only.
+Buy orders require exactly one sizing input: `--amount` or `--shares`.
+Amount-based buys continue to calculate whole shares.
+
+Eligible portfolios and instruments support fractional `--shares` buys and
+sells on EIX. Enter a plain decimal with up to six meaningful decimal places and
+a minimum quantity of **0.000001**. For example, `1.234567` remains `1.234567`
+through preview, ex-ante costs, confirmation and submission. Quantities are not
+rounded. Repeat the **original input** with `--confirm`.
+
+```bash
+sc broker trade buy --isin US0378331005 --shares 1.234567 --venue eix
+# After reviewing the preview and separately confirming:
+sc broker trade buy --isin US0378331005 --shares 1.234567 --venue eix \
+  --confirm <CONFIRMATION_ID>
+```
+
+Fractional buys must meet the instrument's minimum order value (currently EUR 1).
+The minimum is evaluated without rounding the quantity or value into eligibility.
+No EUR 1 minimum is imposed on sells. Zero quantities and quantities exceeding
+sellable holdings are rejected. The eligible EIX calculation accepts up to six
+meaningful decimal places, subject to the numeric bounds below. It preserves
+positive tiny order values in ex-ante cost requests. Full-position liquidation
+and SELL requests with unavailable eligibility remain subject to those same
+submission bounds and backend validation. The CLI never silently adjusts the quantity to liquidate a
+residual. Eligibility and holdings are checked again at confirmation.
+
+Trade numeric inputs must be positive, below `1000000000`, and contain at most
+15 significant digits. Insignificant trailing zeros do not count toward precision.
+
+| Input | Maximum fractional digits |
+| --- | --- |
+| BUY `--amount` | 2 |
+| BUY `--shares` | 6 for eligible EIX fractional orders; otherwise 0 |
+| SELL `--shares` | 6 |
+| `--limit-price`, `--stop-price` | 4 |
+| `--trail-amount`, `--trail-percent` | 10 |
+
+Excess precision and values outside these bounds are rejected before preview;
+prices and quantities are never silently rounded. Quotes used for trading must
+also be positive, below `1000000000`, with at most ten fractional and 15 significant
+digits. BUY amounts always size whole shares using the exact floor at the current
+ask, including stop orders: `10.20 / 0.10` gives `102`, `30.15 / 10.05` gives `3`,
+and `30.14 / 10.05` gives `2`. A calculated quantity outside the supported range
+fails. A refreshed quote that changes the quantity requires a new preview.
+
+Eligible EIX fractional orders preserve exact positive estimated notionals,
+including values below `0.0001`, through cost disclosure and local value caps.
+Other estimated notionals round half-even once to four decimal places before
+disclosure. Derived initial trailing stops also round half-even once to four
+decimal places and retain that approved stop during confirmation. Calculated
+notionals and stops must be positive and below `1000000000`; a rounded initial
+stop must remain below the bid. If eligibility changes an exact calculation to
+a rounded one, confirmation requires a new preview. These numeric bounds do not
+guarantee acceptance by the venue or replace tick-size rules.
 
 Buy amounts below one share at the current ask price return
 `order_size_below_one_share` in JSON output with exit code `10`.
@@ -406,25 +527,45 @@ to restrict CLI-based trading. These do not change backend trading permissions.
 
 ### Recovering from a failed submission
 
-A failed command does not always mean that no order was created. A timeout or
-connection failure can leave the submission outcome unknown.
-
-Before retrying, check `sc broker transactions` or your orders in the Scalable
-app for the same portfolio:
+A failed trade command may still have created an order. Before retrying, check
+`sc broker transactions` or your Scalable app orders for the original portfolio.
+The CLI cannot verify this check for you or your automation.
 
 - If the order exists, do not submit it again.
-- If you cannot establish the outcome, do not create a new preview or submit
-  another order.
-- If you have confirmed that no order was created and intentionally retry,
-  repeat the exact phase-2 command with the same `--confirm` ID while it remains
-  valid. This preserves the original submission's duplicate protection.
+- If you cannot tell whether the order exists, do not retry or request another
+  preview. An empty recent transaction list does not prove that no order was
+  created.
+- If you have confirmed that no order was created, you may repeat the exact
+  command with the same `--confirm` ID before it expires (15 minutes after the
+  preview), if the CLI allows the retry.
 
-Trade confirmation IDs expire after 15 minutes. If a new preview is required,
-first resolve the previous submission's outcome, then review the new preview
-and obtain a separate affirmative confirmation before submitting.
+Retrying the same confirmation keeps its duplicate protection, even after a
+restart. A new preview represents a separate order, even with identical details.
+Duplicate protection checks only the latest order in the portfolio. If another
+order was placed since the original attempt, retrying could create a duplicate.
 
-If the error explicitly reports a backend rejection, treat the submission as
-failed and review the reported reason before trying again.
+Do not retry automatically if you cannot tell whether an order was created or
+you get `trade_submission_busy` (exit 30). A busy call sends no order. Check the
+result of the trade already running before trying again.
+
+If the order was submitted but the CLI warns that it could not save the result,
+keep the `order_id` and do not submit again. In JSON, the warning is
+`data.result.order_submission.persistence_warning`.
+
+<a id="resuming-after-manual-reconciliation"></a>
+
+#### If trading stays blocked
+
+`trade_reconciliation_required` (exit 30) means you need to check whether the
+earlier order was created. New previews stay blocked even after you log out or
+the confirmation expires.
+
+If the saved confirmation has expired or is invalid, checking whether the order
+exists does not clear the block. The CLI has no command to clear it.
+
+Keep the saved trade information on your device. Do not delete or change it to
+get around the block. Contact support for help. After the issue is resolved,
+review a new preview and confirm it separately.
 
 ## Wealth portfolios and valuation
 
@@ -448,3 +589,33 @@ are in EUR, and human output renders rates as percentages.
 and `unavailable` for a null snapshot. Unavailable values and optional missing
 returns stay `null`. Malformed responses fail. Holdings, history and Wealth
 mutations are outside these commands.
+
+## Retirement overview
+
+```bash
+sc retirement overview
+sc retirement overview --product-id <PRODUCT_ID> --json
+```
+
+View your personal Standard or Self-Directed Retirement account without
+changing your Broker context. The CLI checks available accounts on each call
+and selects a sole account automatically. If several accounts are available
+or your ID is no longer available, choose a `product_id` from the list and
+run the command again with `--product-id`.
+
+In JSON, check `data.status`: `select_account` returns choices in
+`data.accounts`, `no_retirement_account` means no eligible account was found,
+and `account_opening` shows opening status without balances.
+
+An `overview` shows the total **including cash**, invested value, cash balance,
+returns by period and payout dates. The two valuations can have different
+currencies and timestamps. Cash has no separate currency or timestamp.
+Self-Directed shows cash available to invest. Standard shows the saved strategy
+and target equity allocation. Negative month offsets refer to dates after
+payouts start. The command does not estimate payout amounts.
+
+JSON amounts and rates are decimal strings. A time-weighted return of `"0.05"`
+means 5%, while an equity allocation of `"60"` means 60%. A `null` field is
+unavailable or does not apply; `"0"` is zero and `[]` is an empty list.
+Check `data.unavailable_sections` for details when part of an overview fails
+to load.

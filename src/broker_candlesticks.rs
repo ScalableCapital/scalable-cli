@@ -1,5 +1,4 @@
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
@@ -7,11 +6,12 @@ use crate::active_session::load_active_session;
 use crate::broker_queries::normalize_broker_isin;
 use crate::cli::{BrokerCandlesticksArgs, BrokerCandlesticksTimeframe};
 use crate::config::AppConfig;
+use crate::decimal::{normalize_decimal_str, normalize_numeric_decimal};
 use crate::graphql::execute_graphql_typed;
 use crate::identity::session_refresh::execute_with_refresh_retry;
+use crate::platform::timestamp::Timestamp as ParsedTimestamp;
 use crate::quote_source::QuoteSource;
 use crate::session::SessionManager;
-use crate::trade_execution::normalize_decimal_str;
 
 pub(crate) const QUERY: &str = r#"
 query BrokerCandlesticks($isin: String!, $source: MarketDataSource!, $timeFrames: [TimeFrame!]!) {
@@ -155,23 +155,27 @@ fn map_candlesticks_response(
     if security.currency.len() != 3 || !security.currency.bytes().all(|b| b.is_ascii_uppercase()) {
         return Err(invalid("currency must be a three-letter currency code"));
     }
-    let candles = series.data_points.iter().map(|point| {
-        let start = DateTime::parse_from_rfc3339(&point.start_timestamp.time)
-            .map_err(|_| invalid("contains an invalid start timestamp"))?;
-        let end = DateTime::parse_from_rfc3339(&point.end_timestamp.time)
-            .map_err(|_| invalid("contains an invalid end timestamp"))?;
-        if start > end {
-            return Err(invalid("interval start is after its end"));
-        }
-        Ok(json!({
-            "open": price(&point.open)?,
-            "high": price(&point.high)?,
-            "low": price(&point.low)?,
-            "close": price(&point.close)?,
-            "start_time_utc": start.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Millis, true),
-            "end_time_utc": end.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Millis, true),
-        }))
-    }).collect::<Result<Vec<_>>>()?;
+    let candles = series
+        .data_points
+        .iter()
+        .map(|point| {
+            let start = ParsedTimestamp::parse(&point.start_timestamp.time)
+                .ok_or_else(|| invalid("contains an invalid start timestamp"))?;
+            let end = ParsedTimestamp::parse(&point.end_timestamp.time)
+                .ok_or_else(|| invalid("contains an invalid end timestamp"))?;
+            if start > end {
+                return Err(invalid("interval start is after its end"));
+            }
+            Ok(json!({
+                "open": price(&point.open)?,
+                "high": price(&point.high)?,
+                "low": price(&point.low)?,
+                "close": price(&point.close)?,
+                "start_time_utc": start.format_utc_millis(),
+                "end_time_utc": end.format_utc_millis(),
+            }))
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok(json!({
         "isin": isin,
         "timeframe": timeframe.as_cli_value(),
@@ -212,39 +216,7 @@ fn price(value: &RawValue) -> Result<String> {
 }
 
 fn numeric_price(raw: &str) -> Option<String> {
-    let (mantissa, exponent) = match raw.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
-        None => (raw, 0),
-    };
-    if !(-4096..=4096).contains(&exponent) {
-        return None;
-    }
-    let negative = mantissa.starts_with('-');
-    let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa);
-    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    if whole.is_empty()
-        || !whole
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let digits = format!("{whole}{fraction}");
-    let position = whole.len() as i64 + i64::from(exponent);
-    let expanded = if position <= 0 {
-        format!("0.{}{digits}", "0".repeat((-position) as usize))
-    } else if position >= digits.len() as i64 {
-        format!("{digits}{}", "0".repeat(position as usize - digits.len()))
-    } else {
-        let position = position as usize;
-        format!("{}.{}", &digits[..position], &digits[position..])
-    };
-    Some(normalize_decimal_str(&if negative {
-        format!("-{expanded}")
-    } else {
-        expanded
-    }))
+    normalize_numeric_decimal(raw)
 }
 
 #[cfg(test)]

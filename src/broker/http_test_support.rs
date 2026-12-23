@@ -81,6 +81,7 @@ pub(crate) fn sample_config() -> AppConfig {
             pkcs11: None,
         },
         trade_controls: None,
+        access_controls: None,
     }
 }
 

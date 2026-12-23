@@ -98,6 +98,7 @@ fn capabilities_returns_machine_json_envelope() {
     assert!(commands.contains(&json!("broker.performance-matrix")));
     assert!(commands.contains(&json!("broker.candlesticks")));
     assert!(commands.contains(&json!("broker.quote")));
+    assert!(commands.contains(&json!("broker.price-alerts.update")));
     assert!(commands.contains(&json!("broker.price-alerts.remove")));
     assert!(commands.contains(&json!("broker.savings-plans.config")));
     assert!(commands.contains(&json!("broker.trade.buy")));
@@ -332,6 +333,12 @@ fn parse_failure_with_json_returns_machine_envelope_for_invalid_subcommand() {
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("utf8 stdout");
     let envelope: Value = serde_json::from_str(&stdout).expect("machine json envelope");
 
+    assert_eq!(stdout.lines().count(), 1);
+    let message = envelope["error"]["message"]
+        .as_str()
+        .expect("error message");
+    assert!(message.contains('\n'));
+    assert!(message.contains("Usage:"));
     assert_eq!(envelope["ok"], json!(false));
     assert_eq!(envelope["command"], json!("broker"));
     assert_eq!(envelope["error"]["code"], json!("invalid_input"));

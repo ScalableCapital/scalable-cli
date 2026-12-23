@@ -233,6 +233,7 @@ mod tests {
                 }),
             },
             trade_controls: None,
+            access_controls: None,
         };
 
         let options = current_dpop_runtime_options(&config);

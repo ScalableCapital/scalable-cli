@@ -1,87 +1,44 @@
-use crate::broker::portfolios::project_accessible_broker_portfolios_response;
+use crate::broker::chart::{
+    BROKER_CHART_QUERY, broker_chart_variables, project_broker_chart_response,
+};
+use crate::broker::holdings::{BROKER_HOLDINGS_QUERY, project_broker_holdings_response};
+use crate::broker::search::{BROKER_SEARCH_QUERY, project_broker_search_response};
 use crate::broker::transactions::{
     BROKER_TRANSACTIONS_QUERY, broker_transactions_variables_from_normalized,
     normalize_broker_transactions_query_input, project_broker_transactions_response,
 };
-use anyhow::{Result, anyhow};
+use crate::broker::watchlist::{BROKER_WATCHLIST_QUERY, project_broker_watchlist_response};
+use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::active_session::load_active_session;
 use crate::active_session::resolve_active_env;
+use crate::broker::portfolios::resolve_broker_ids;
 use crate::broker_projections::project_broker_portfolio_chart_response;
 use crate::broker_queries::{
     BROKER_LATEST_STOP_PRICE_QUERY, BROKER_PORTFOLIO_CHART_QUERY, BrokerChartTarget,
     broker_portfolio_chart_variables, normalize_broker_chart_target,
 };
 use crate::broker_shared::{
-    broker_result_envelope, fingerprint_payload_for_transactions_input, resolve_broker_ids,
-    validated_broker_input,
+    broker_result_envelope, fingerprint_payload_for_transactions_input, validated_broker_input,
 };
 use crate::config::AppConfig;
 use crate::graphql::execute_graphql;
 use crate::helpers::{
-    BROKER_CHART_QUERY, BROKER_DERIVATIVES_SEARCH_QUERY, BROKER_HOLDINGS_QUERY,
-    BROKER_LIMITS_QUERY, BROKER_ORDER_VENUES_QUERY, BROKER_OVERVIEW_QUERY,
-    BROKER_PRICE_ALERTS_QUERY, BROKER_QUOTE_QUERY, BROKER_SAVINGS_PLANS_QUERY, BROKER_SEARCH_QUERY,
-    BROKER_SECURITY_NEWS_QUERY, BROKER_TRANSACTION_DETAILS_QUERY, BROKER_WATCHLIST_QUERY,
-    broker_chart_variables, broker_derivatives_search_variables, broker_holdings_variables,
-    broker_limits_variables, broker_order_venues_variables, broker_overview_variables,
-    broker_price_alerts_variables, broker_quote_variables, broker_savings_plans_variables,
-    broker_search_variables, broker_transaction_details_variables, broker_watchlist_variables,
+    BROKER_DERIVATIVES_SEARCH_QUERY, BROKER_LIMITS_QUERY, BROKER_ORDER_VENUES_QUERY,
+    BROKER_OVERVIEW_QUERY, BROKER_PRICE_ALERTS_QUERY, BROKER_SECURITY_NEWS_QUERY,
+    BROKER_TRANSACTION_DETAILS_QUERY, broker_derivatives_search_variables,
+    broker_holdings_variables, broker_limits_variables, broker_order_venues_variables,
+    broker_overview_variables, broker_price_alerts_variables, broker_search_variables,
+    broker_transaction_details_variables, broker_watchlist_variables,
     normalize_broker_derivatives_search_query_input, project_broker_cash_breakdown_response,
-    project_broker_chart_response, project_broker_derivatives_search_response,
-    project_broker_holdings_response, project_broker_order_venues_response,
+    project_broker_derivatives_search_response, project_broker_order_venues_response,
     project_broker_overview_response, project_broker_price_alerts_response,
-    project_broker_quote_response, project_broker_savings_plans_response,
-    project_broker_search_response, project_broker_security_news_response,
-    project_broker_transaction_details_response, project_broker_watchlist_response,
+    project_broker_security_news_response, project_broker_transaction_details_response,
 };
 use crate::identity::session_refresh::execute_with_refresh_retry;
 use crate::payload_fingerprint::checksum_for_payload;
-use crate::savings_plan_confirmation::inspect_and_clear_matching;
 use crate::session::SessionManager;
-
-pub(crate) fn execute_broker_portfolios(
-    _args: crate::cli::BrokerPortfoliosArgs,
-    config: &AppConfig,
-    session_manager: &mut SessionManager,
-) -> Result<Value> {
-    let dpop_options = crate::channel::current_dpop_runtime_options(config);
-    let dpop_options = &dpop_options;
-    let env = resolve_active_env(session_manager)?;
-    let env_cfg = crate::channel::current_env_config();
-    let loaded = load_active_session(session_manager, env, &env_cfg, dpop_options)?;
-    let mut session = loaded.session;
-    let access_context = loaded.access_context;
-    let account_id = session.person_id.trim().to_string();
-    if account_id.is_empty() {
-        return Err(anyhow!(
-            "Broker context invalid: session person id must be a non-empty string"
-        ));
-    }
-    let variables = json!({ "id": account_id });
-    let response = execute_with_refresh_retry(
-        session_manager,
-        env,
-        &env_cfg,
-        &mut session,
-        access_context,
-        dpop_options,
-        |token| {
-            execute_graphql(
-                &env_cfg.graphql_url,
-                token,
-                crate::broker::portfolios::RESOLVE_BROKER_IDS_QUERY,
-                &variables,
-                Some("ResolveBrokerIds"),
-                access_context,
-                dpop_options,
-            )
-        },
-    )?;
-
-    project_accessible_broker_portfolios_response(&response)
-}
 
 pub(crate) fn execute_broker_overview(
     args: crate::cli::BrokerOverviewArgs,
@@ -101,7 +58,7 @@ pub(crate) fn execute_broker_overview(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
+        config,
         args.portfolio_id.as_deref(),
     )?;
     let input = validated_broker_input(&ids, args.include_year_to_date)?;
@@ -160,7 +117,7 @@ pub(crate) fn execute_broker_transactions(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
+        config,
         args.portfolio_id.as_deref(),
     )?;
     let input = validated_broker_input(&ids, false)?;
@@ -227,7 +184,7 @@ pub(crate) fn execute_broker_transaction_details(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
+        config,
         args.portfolio_id.as_deref(),
     )?;
     let input = validated_broker_input(&ids, false)?;
@@ -346,7 +303,7 @@ pub(crate) fn execute_broker_holdings(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
+        config,
         args.portfolio_id.as_deref(),
     )?;
     let input = validated_broker_input(&ids, args.include_year_to_date)?
@@ -393,7 +350,7 @@ pub(crate) fn execute_broker_order_venues(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
+        config,
         args.portfolio_id.as_deref(),
     )?;
     let variables = broker_order_venues_variables(&ids.portfolio_id)?;
@@ -438,7 +395,7 @@ pub(crate) fn execute_broker_watchlist(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
+        config,
         args.portfolio_id.as_deref(),
     )?;
     let input = validated_broker_input(&ids, args.include_year_to_date)?
@@ -485,7 +442,7 @@ pub(crate) fn execute_broker_search(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
+        config,
         args.portfolio_id.as_deref(),
     )?;
     let input = validated_broker_input(&ids, args.include_year_to_date)?;
@@ -533,7 +490,7 @@ pub(crate) fn execute_broker_derivatives_search(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
+        config,
         args.portfolio_id.as_deref(),
     )?;
     let input = validated_broker_input(&ids, false)?;
@@ -559,54 +516,6 @@ pub(crate) fn execute_broker_derivatives_search(
     )?;
     let projected =
         project_broker_derivatives_search_response(&input, &normalized_query, &response)?;
-    Ok(broker_result_envelope(&ids, projected))
-}
-
-pub(crate) fn execute_broker_quote(
-    args: crate::cli::BrokerQuoteArgs,
-    config: &AppConfig,
-    session_manager: &mut SessionManager,
-) -> Result<Value> {
-    let dpop_options = crate::channel::current_dpop_runtime_options(config);
-    let dpop_options = &dpop_options;
-    let env = resolve_active_env(session_manager)?;
-    let env_cfg = crate::channel::current_env_config();
-    let loaded = load_active_session(session_manager, env, &env_cfg, dpop_options)?;
-    let mut session = loaded.session;
-    let access_context = loaded.access_context;
-    let ids = resolve_broker_ids(
-        session_manager,
-        env,
-        &env_cfg,
-        &mut session,
-        access_context,
-        dpop_options,
-        args.portfolio_id.as_deref(),
-    )?;
-    let input = validated_broker_input(&ids, args.include_year_to_date)?
-        .with_quote_source(args.quote_source.unwrap_or_default());
-    let requested_isin = args.isin.trim().to_string();
-    let variables = broker_quote_variables(&input, &requested_isin)?;
-    let response = execute_with_refresh_retry(
-        session_manager,
-        env,
-        &env_cfg,
-        &mut session,
-        access_context,
-        dpop_options,
-        |token| {
-            execute_graphql(
-                &env_cfg.graphql_url,
-                token,
-                BROKER_QUOTE_QUERY,
-                &variables,
-                Some("BrokerQuote"),
-                access_context,
-                dpop_options,
-            )
-        },
-    )?;
-    let projected = project_broker_quote_response(&input, &requested_isin, &response)?;
     Ok(broker_result_envelope(&ids, projected))
 }
 
@@ -668,7 +577,7 @@ pub(crate) fn execute_broker_chart(
                 &env_cfg,
                 &mut session,
                 access_context,
-                dpop_options,
+                config,
                 portfolio_id.as_deref(),
             )?;
             let input = validated_broker_input(&ids, true)?;
@@ -758,7 +667,7 @@ pub(crate) fn execute_broker_price_alerts(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
+        config,
         portfolio_id.as_deref(),
     )?;
     let input = validated_broker_input(&ids, false)?;
@@ -804,7 +713,7 @@ pub(crate) fn execute_broker_cash_breakdown(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
+        config,
         args.portfolio_id.as_deref(),
     )?;
     let input = validated_broker_input(&ids, false)?;
@@ -832,75 +741,10 @@ pub(crate) fn execute_broker_cash_breakdown(
     Ok(broker_result_envelope(&ids, projected))
 }
 
-pub(crate) fn execute_broker_savings_plans(
-    args: crate::cli::BrokerSavingsPlansArgs,
-    config: &AppConfig,
-    session_manager: &mut SessionManager,
-) -> Result<Value> {
-    let dpop_options = crate::channel::current_dpop_runtime_options(config);
-    let dpop_options = &dpop_options;
-    let crate::cli::BrokerSavingsPlansArgs {
-        command: _,
-        portfolio_id,
-        json: _,
-    } = args;
-
-    let env = resolve_active_env(session_manager)?;
-    let env_cfg = crate::channel::current_env_config();
-    let loaded = load_active_session(session_manager, env, &env_cfg, dpop_options)?;
-    let mut session = loaded.session;
-    let access_context = loaded.access_context;
-    let ids = resolve_broker_ids(
-        session_manager,
-        env,
-        &env_cfg,
-        &mut session,
-        access_context,
-        dpop_options,
-        portfolio_id.as_deref(),
-    )?;
-    let input = validated_broker_input(&ids, false)?;
-    let variables = broker_savings_plans_variables(&input)?;
-    let response = execute_with_refresh_retry(
-        session_manager,
-        env,
-        &env_cfg,
-        &mut session,
-        access_context,
-        dpop_options,
-        |token| {
-            execute_graphql(
-                &env_cfg.graphql_url,
-                token,
-                BROKER_SAVINGS_PLANS_QUERY,
-                &variables,
-                Some("BrokerSavingsPlans"),
-                access_context,
-                dpop_options,
-            )
-        },
-    )?;
-    let mut projected = project_broker_savings_plans_response(&input, &response)?;
-    if let Some(inspection) =
-        inspect_and_clear_matching(env.as_str(), &ids.account_id, &ids.portfolio_id)?
-        && let Some(result) = projected.as_object_mut()
-    {
-        result.insert(
-            "submission_inspection".to_string(),
-            json!({
-                "cleared_unknown_submission_gate": inspection.cleared_unknown_submission_gate,
-                "isin": inspection.marker.isin,
-                "timestamp_epoch": inspection.marker.timestamp_epoch,
-                "state": inspection.marker.state,
-            }),
-        );
-    }
-    Ok(broker_result_envelope(&ids, projected))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::portfolios::execute_broker_portfolios;
     use mockito::{Matcher, Server};
 
     use crate::broker::http_test_support::*;
@@ -908,8 +752,8 @@ mod tests {
         BrokerCashBreakdownArgs, BrokerChartArgs, BrokerChartTimeframe, BrokerDerivativeIssuer,
         BrokerDerivativeKnockoutSubcategory, BrokerDerivativeSortField, BrokerDerivativeSortOrder,
         BrokerDerivativeStrategy, BrokerDerivativeType, BrokerDerivativesSearchArgs,
-        BrokerOrderVenuesArgs, BrokerOverviewArgs, BrokerPortfoliosArgs, BrokerQuoteArgs,
-        BrokerSearchArgs, BrokerTransactionDetailsArgs, BrokerTransactionsArgs,
+        BrokerOrderVenuesArgs, BrokerOverviewArgs, BrokerPortfoliosArgs, BrokerSearchArgs,
+        BrokerTransactionDetailsArgs, BrokerTransactionsArgs,
     };
     use crate::machine::classify_error;
 
@@ -974,16 +818,6 @@ mod tests {
             expiry_to: None,
             sort_field: Some(BrokerDerivativeSortField::Leverage),
             sort_order: Some(BrokerDerivativeSortOrder::Desc),
-            json: true,
-        }
-    }
-
-    fn sample_quote_args() -> BrokerQuoteArgs {
-        BrokerQuoteArgs {
-            portfolio_id: Some("portfolio-1".to_string()),
-            isin: "US0378331005".to_string(),
-            include_year_to_date: true,
-            quote_source: None,
             json: true,
         }
     }
@@ -1390,14 +1224,126 @@ mod tests {
     }
 
     #[test]
-    fn execute_broker_transactions_isolates_instrument_filters() {
-        for (isin, ticker, statuses, securities, crypto) in [
-            (Some("US0378331005"), None, vec![], true, false),
-            (None, Some("btc"), vec![], false, true),
-            (Some("US0378331005"), Some("btc"), vec![], true, true),
-            (None, None, vec![], true, true),
-            (None, Some("btc"), vec!["created"], false, false),
-            (None, Some("btc"), vec!["created", "filled"], false, true),
+    fn execute_broker_transactions_isolates_stream_filters() {
+        for (isin, ticker, statuses, types, crypto_types, securities, crypto) in [
+            (
+                Some("US0378331005"),
+                None,
+                vec![],
+                vec!["BUY"],
+                json!(["BUY"]),
+                true,
+                false,
+            ),
+            (
+                None,
+                Some("btc"),
+                vec![],
+                vec!["BUY"],
+                json!(["BUY"]),
+                false,
+                true,
+            ),
+            (
+                Some("US0378331005"),
+                Some("btc"),
+                vec![],
+                vec!["BUY"],
+                json!(["BUY"]),
+                true,
+                true,
+            ),
+            (None, None, vec![], vec![], Value::Null, true, true),
+            (
+                None,
+                Some("btc"),
+                vec!["created"],
+                vec!["BUY"],
+                json!(["BUY"]),
+                false,
+                false,
+            ),
+            (
+                None,
+                Some("btc"),
+                vec!["created", "filled"],
+                vec!["BUY"],
+                json!(["BUY"]),
+                false,
+                true,
+            ),
+            (
+                None,
+                None,
+                vec![],
+                vec!["DISTRIBUTION"],
+                json!([]),
+                true,
+                false,
+            ),
+            (
+                None,
+                None,
+                vec![],
+                vec!["BUY", "DISTRIBUTION"],
+                json!(["BUY"]),
+                true,
+                true,
+            ),
+            (
+                None,
+                None,
+                vec![],
+                vec!["REINVESTMENT"],
+                json!([]),
+                true,
+                false,
+            ),
+            (
+                None,
+                Some("btc"),
+                vec![],
+                vec!["DISTRIBUTION"],
+                json!([]),
+                false,
+                false,
+            ),
+            (
+                Some("US0378331005"),
+                None,
+                vec![],
+                vec!["BUY", "DISTRIBUTION"],
+                json!(["BUY"]),
+                true,
+                false,
+            ),
+            (
+                Some("US0378331005"),
+                Some("btc"),
+                vec![],
+                vec!["DISTRIBUTION"],
+                json!([]),
+                true,
+                false,
+            ),
+            (
+                None,
+                None,
+                vec!["created"],
+                vec!["BUY", "DISTRIBUTION"],
+                json!(["BUY"]),
+                true,
+                false,
+            ),
+            (
+                None,
+                None,
+                vec!["filled"],
+                vec!["DISTRIBUTION"],
+                json!([]),
+                true,
+                false,
+            ),
         ] {
             let tmp = tempfile::tempdir().expect("tempdir");
             let mut server = Server::new();
@@ -1414,6 +1360,12 @@ mod tests {
             args.isin = isin.map(str::to_string);
             args.crypto_ticker = ticker.map(str::to_string);
             args.status = statuses.into_iter().map(str::to_string).collect();
+            args.type_filter = types.iter().map(|value| value.to_string()).collect();
+            let broker_types = if types.is_empty() {
+                Value::Null
+            } else {
+                json!(types)
+            };
             let mut portfolio = json!({});
             if securities {
                 portfolio["moreTransactions"] = json!({"cursor": "securities-next", "total": 2,
@@ -1426,8 +1378,8 @@ mod tests {
             let request = server.mock("POST", "/")
                 .match_body(Matcher::PartialJson(json!({"operation_name": "BrokerTransactions", "variables": {
                     "includeSecurities": securities, "includeCrypto": crypto,
-                    "brokerInput": {"isin": isin, "cursor": "cursor-123"},
-                    "cryptoInput": {"coin": ticker.map(str::to_ascii_uppercase), "cursor": "crypto-cursor-123"}
+                    "brokerInput": {"isin": isin, "cursor": "cursor-123", "type": broker_types},
+                    "cryptoInput": {"coin": ticker.map(str::to_ascii_uppercase), "cursor": "crypto-cursor-123", "type": crypto_types}
                 }})))
                 .with_header("content-type", "application/json")
                 .with_body(json!({"data": {"account": {"brokerPortfolio": portfolio}}}).to_string())
@@ -1435,6 +1387,8 @@ mod tests {
             let payload =
                 execute_broker_transactions(args, &config, &mut sessions).expect("transactions");
             let result = &payload["result"];
+            assert_eq!(result["input"]["type"], broker_types);
+            assert_eq!(result["crypto_input"]["type"], crypto_types);
             for (stream, included, id, cursor, total) in [
                 (result, securities, "security-1", "securities-next", 2),
                 (&result["crypto"], crypto, "crypto-1", "crypto-next", 3),
@@ -2094,232 +2048,6 @@ mod tests {
         assert!(err.to_string().contains("valid ISIN"));
     }
 
-    #[test]
-    fn execute_broker_quote_accepts_derivative_isin() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut server = Server::new();
-        let _channel_guard = TestChannelGuard::for_server(&server);
-        let _cfg_guard = EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().to_string());
-        let config = sample_config();
-        ensure_runtime_dpop_key(&config);
-        let mut session_manager = SessionManager::new(&config).expect("session manager");
-        session_manager
-            .save_active(&sample_stored_session(crate::channel::current_env()))
-            .expect("save session");
-        let expected_auth_header = expected_authorization_header();
-
-        let quote_mock = server
-            .mock("POST", "/")
-            .match_header("authorization", expected_auth_header)
-            .match_body(Matcher::Regex("BrokerQuote".to_string()))
-            .match_body(Matcher::PartialJson(json!({
-                "variables": {
-                    "accountId": "person-1",
-                    "portfolioId": "portfolio-1",
-                    "includeYearToDate": false,
-                    "isin": "DE000HSBC121"
-                }
-            })))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{
-                    "data": {
-                        "account": {
-                            "brokerPortfolio": {
-                                "security": {
-                                    "id": "security-derivative-1",
-                                    "isin": "DE000HSBC121",
-                                    "name": "Apple Turbo Long",
-                                    "type": "WARRANT",
-                                    "quoteTick": {
-                                        "venue": "MUNC",
-                                        "id": "tick-1",
-                                        "midPrice": 12.34,
-                                        "bidPrice": 12.30,
-                                        "askPrice": 12.38,
-                                        "currency": "EUR",
-                                        "timestampUtc": {
-                                            "time": "2026-03-11T08:00:00Z"
-                                        },
-                                        "isOutdated": false,
-                                        "performanceDate": {
-                                            "date": "2026-03-11"
-                                        },
-                                        "performancesByTimeframe": []
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }"#,
-            )
-            .create();
-
-        let payload = execute_broker_quote(
-            crate::cli::BrokerQuoteArgs {
-                portfolio_id: Some("portfolio-1".to_string()),
-                isin: "DE000HSBC121".to_string(),
-                include_year_to_date: false,
-                quote_source: None,
-                json: true,
-            },
-            &config,
-            &mut session_manager,
-        )
-        .expect("quote payload");
-
-        assert_eq!(
-            payload.pointer("/result/isin").and_then(Value::as_str),
-            Some("DE000HSBC121")
-        );
-        assert_eq!(
-            payload
-                .pointer("/result/security_type")
-                .and_then(Value::as_str),
-            Some("WARRANT")
-        );
-        quote_mock.assert();
-    }
-
-    #[test]
-    fn execute_broker_quote_rejects_invalid_isin_before_network() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let server = Server::new();
-        let _channel_guard = TestChannelGuard::for_server(&server);
-        let _cfg_guard = EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().to_string());
-        let config = sample_config();
-        ensure_runtime_dpop_key(&config);
-        let mut session_manager = SessionManager::new(&config).expect("session manager");
-        session_manager
-            .save_active(&sample_stored_session(crate::channel::current_env()))
-            .expect("save session");
-
-        let mut args = sample_quote_args();
-        args.isin = "US0378331006".to_string();
-
-        let err = execute_broker_quote(args, &config, &mut session_manager)
-            .expect_err("invalid isin should fail locally");
-        assert!(err.to_string().contains("field 'isin'"));
-        assert!(err.to_string().contains("valid ISIN"));
-    }
-
-    #[test]
-    fn execute_broker_quote_happy_path_wraps_quote_in_resolution_envelope() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut server = Server::new();
-        let _channel_guard = TestChannelGuard::for_server(&server);
-        let _cfg_guard = EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().to_string());
-        let config = sample_config();
-        ensure_runtime_dpop_key(&config);
-        let mut session_manager = SessionManager::new(&config).expect("session manager");
-        session_manager
-            .save_active(&sample_stored_session(crate::channel::current_env()))
-            .expect("save session");
-        let expected_auth_header = expected_authorization_header();
-
-        let quote_mock = server
-            .mock("POST", "/")
-            .match_header("authorization", expected_auth_header)
-            .match_body(Matcher::Regex("BrokerQuote".to_string()))
-            .match_body(Matcher::PartialJson(json!({
-                "variables": {
-                    "accountId": "person-1",
-                    "portfolioId": "portfolio-1",
-                    "isin": "US0378331005",
-                    "includeYearToDate": true,
-                    "quoteSource": "CONSOLIDATED"
-                }
-            })))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{
-                    "data": {
-                        "account": {
-                            "brokerPortfolio": {
-                                "security": {
-                                    "id": "security-1",
-                                    "isin": "US0378331005",
-                                    "name": "Apple",
-                                    "type": "EQ",
-                                    "quoteTick": {
-                                        "venue": "MUNC",
-                                        "id": "tick-1",
-                                        "isin": "US0378331005",
-                                        "midPrice": 201.1,
-                                        "currency": "USD",
-                                        "bidPrice": 201.0,
-                                        "askPrice": 201.2,
-                                        "isOutdated": false,
-                                        "timestampUtc": {
-                                            "time": "2026-03-11T08:00:00Z"
-                                        },
-                                        "performanceDate": {
-                                            "date": "2026-03-11"
-                                        },
-                                        "performancesByTimeframe": [
-                                            {
-                                                "timeframe": "ONE_DAY",
-                                                "performance": 0.01,
-                                                "simpleAbsoluteReturn": 2.0
-                                            }
-                                        ]
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }"#,
-            )
-            .create();
-
-        let payload = execute_broker_quote(sample_quote_args(), &config, &mut session_manager)
-            .expect("quote payload");
-
-        assert_eq!(
-            payload.get("account_id").and_then(Value::as_str),
-            Some("person-1")
-        );
-        assert_eq!(
-            payload
-                .pointer("/resolution/portfolio")
-                .and_then(Value::as_str),
-            Some("explicit")
-        );
-        assert_eq!(
-            payload.pointer("/result/isin").and_then(Value::as_str),
-            Some("US0378331005")
-        );
-        assert_eq!(
-            payload
-                .pointer("/result/security_id")
-                .and_then(Value::as_str),
-            Some("security-1")
-        );
-        assert_eq!(
-            payload.pointer("/result/quote_mid_price"),
-            Some(&json!(201.1))
-        );
-        assert_eq!(
-            payload
-                .pointer("/result/quote_tick_id")
-                .and_then(Value::as_str),
-            Some("tick-1")
-        );
-        assert_eq!(
-            payload
-                .pointer("/result/quote_timestamp_utc")
-                .and_then(Value::as_str),
-            Some("2026-03-11T08:00:00Z")
-        );
-        assert_eq!(
-            payload.pointer("/result/quote_performances/0/timeframe"),
-            Some(&json!("ONE_DAY"))
-        );
-        quote_mock.assert();
-    }
-
     fn portfolio_chart_response(account: &str, portfolio: &str) -> Value {
         json!({"data": {"account": {"id": account, "brokerPortfolio": {"id": portfolio, "timeseries": [{
             "timeframe": "ONE_YEAR", "closingReferencePoint": {"valuation": "100.00", "absoluteReturn": 0, "timestampUtc": {"time": "2025-10-09T10:00:00Z"}},
@@ -2463,14 +2191,25 @@ mod tests {
 
     #[test]
     fn portfolio_chart_execution_propagates_backend_and_response_errors() {
-        for (response, expected_code) in [
+        for (response, expected_code, expected_exit) in [
             (
                 json!({"errors": [{"message": "forbidden", "extensions": {"code": "FORBIDDEN"}}]}),
                 "internal_error",
+                1,
             ),
             (
                 portfolio_chart_response("other-account", "portfolio-1"),
                 "broker_response_invalid",
+                30,
+            ),
+            (
+                {
+                    let mut response = portfolio_chart_response("person-1", "portfolio-1");
+                    response["errors"] = json!([{"extensions": {"code": "INTERNAL_SERVER_ERROR"}}]);
+                    response
+                },
+                "backend_graphql_error",
+                30,
             ),
         ] {
             let tmp = tempfile::tempdir().expect("tempdir");
@@ -2499,7 +2238,9 @@ mod tests {
                 &mut manager,
             )
             .expect_err("error");
-            assert_eq!(classify_error(&err).code, expected_code, "{err:#}");
+            let classified = classify_error(&err);
+            assert_eq!(classified.code, expected_code, "{err:#}");
+            assert_eq!(classified.exit_code, expected_exit, "{err:#}");
             chart.assert();
         }
     }
@@ -2785,9 +2526,19 @@ mod tests {
 
     #[test]
     fn execute_broker_candlesticks_rejects_http_graphql_and_invalid_data() {
-        for (status, body, expected) in [
-            (401, json!({}), "GraphQL HTTP error 401"),
-            (403, json!({}), "GraphQL HTTP error 403"),
+        for (status, body, expected, code) in [
+            (
+                401,
+                json!({}),
+                "GraphQL HTTP error 401",
+                "backend_http_error",
+            ),
+            (
+                403,
+                json!({}),
+                "GraphQL HTTP error 403",
+                "backend_http_error",
+            ),
             (
                 200,
                 json!({"data":{"candlesticksTimeSeries":{
@@ -2795,11 +2546,13 @@ mod tests {
                 "candlesticks":[{"timeFrame":"ONE_MONTH", "dataPoints":[]}]
             }}, "errors":[{"message":"Unavailable", "extensions":{"code":"INTERNAL_SERVER_ERROR"}}]}),
                 "GraphQL returned errors",
+                "backend_graphql_error",
             ),
             (
                 200,
                 json!({"data":{"candlesticksTimeSeries":{"isin":[]}}}),
                 "Broker response invalid: candlesticks response could not be mapped",
+                "broker_response_invalid",
             ),
         ] {
             let tmp = tempfile::tempdir().unwrap();
@@ -2834,9 +2587,9 @@ mod tests {
             )
             .unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
-            if expected.starts_with("Broker response invalid") {
-                assert_eq!(classify_error(&error).code, "broker_response_invalid");
-            }
+            let classified = classify_error(&error);
+            assert_eq!(classified.code, code);
+            assert_eq!(classified.exit_code, 30);
             mock.assert();
         }
     }
@@ -2909,84 +2662,6 @@ mod tests {
         );
         assert_eq!(payload.get("point_count").and_then(Value::as_u64), Some(0));
         chart_mock.assert();
-    }
-
-    #[test]
-    fn execute_broker_quote_preserves_soft_success_for_checksum_valid_unknown_isin() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut server = Server::new();
-        let _channel_guard = TestChannelGuard::for_server(&server);
-        let _cfg_guard = EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().to_string());
-        let config = sample_config();
-        ensure_runtime_dpop_key(&config);
-        let mut session_manager = SessionManager::new(&config).expect("session manager");
-        session_manager
-            .save_active(&sample_stored_session(crate::channel::current_env()))
-            .expect("save session");
-        let expected_auth_header = expected_authorization_header();
-
-        let quote_mock = server
-            .mock("POST", "/")
-            .match_header("authorization", expected_auth_header)
-            .match_body(Matcher::Regex("BrokerQuote".to_string()))
-            .match_body(Matcher::PartialJson(json!({
-                "variables": {
-                    "accountId": "person-1",
-                    "portfolioId": "portfolio-1",
-                    "isin": "LU2903252406",
-                    "includeYearToDate": false
-                }
-            })))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{
-                    "data": {
-                        "account": {
-                            "brokerPortfolio": {
-                                "security": {
-                                    "id": "security-unknown-1",
-                                    "isin": "LU2903252406",
-                                    "name": "LU2903252406",
-                                    "type": "EQ",
-                                    "quoteTick": null
-                                }
-                            }
-                        }
-                    }
-                }"#,
-            )
-            .create();
-
-        let payload = execute_broker_quote(
-            BrokerQuoteArgs {
-                portfolio_id: Some("portfolio-1".to_string()),
-                isin: "LU2903252406".to_string(),
-                include_year_to_date: false,
-                quote_source: None,
-                json: true,
-            },
-            &config,
-            &mut session_manager,
-        )
-        .expect("quote payload");
-
-        assert_eq!(
-            payload.pointer("/result/isin").and_then(Value::as_str),
-            Some("LU2903252406")
-        );
-        assert_eq!(
-            payload
-                .pointer("/result/security_id")
-                .and_then(Value::as_str),
-            Some("security-unknown-1")
-        );
-        assert_eq!(
-            payload.pointer("/result/quote_mid_price"),
-            Some(&Value::Null)
-        );
-        assert_eq!(payload.pointer("/result/quote_tick_id"), Some(&Value::Null));
-        quote_mock.assert();
     }
 
     #[test]

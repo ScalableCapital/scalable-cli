@@ -1,4 +1,12 @@
-use crate::broker::portfolios::{RESOLVE_BROKER_IDS_QUERY, personal_portfolio_ids};
+use crate::broker::portfolios::{
+    context, execute_broker_portfolios as execute_broker_portfolios_query,
+    render_broker_portfolios_text,
+};
+use crate::broker::price_alerts::{
+    execute_broker_price_alert_remove, execute_broker_price_alert_update,
+};
+use crate::broker::quote::execute_broker_quote as execute_broker_quote_query;
+use crate::broker::savings_plans::execute_broker_savings_plans as execute_broker_savings_plans_query;
 use anyhow::{Result, anyhow, bail};
 use clap::ValueEnum;
 use serde_json::{Value, json};
@@ -6,9 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::active_session::load_active_session;
 use crate::active_session::resolve_active_env;
-use crate::broker_context::{
-    BrokerContext, context_file_path, load_context as load_broker_context,
-    save_context as save_broker_context,
+use crate::broker::portfolios::{ResolvedBrokerIds, resolve_broker_ids};
+use crate::broker::savings_plans::confirmation::{
+    SavingsPlanConfirmation, assert_preview_allowed, finalize_consumed, finalize_unknown,
+    load_pending as load_savings_plan_confirmation, start_submission, store_pending,
 };
 use crate::broker_portfolio_groups::{
     execute_broker_portfolio_groups, execute_broker_portfolio_groups_assign,
@@ -26,44 +35,37 @@ use crate::broker_query_execution::{
     execute_broker_holdings as execute_broker_holdings_query,
     execute_broker_order_venues as execute_broker_order_venues_query,
     execute_broker_overview as execute_broker_overview_query,
-    execute_broker_portfolios as execute_broker_portfolios_query,
     execute_broker_price_alerts as execute_broker_price_alerts_query,
-    execute_broker_quote as execute_broker_quote_query,
-    execute_broker_savings_plans as execute_broker_savings_plans_query,
     execute_broker_search as execute_broker_search_query,
     execute_broker_security_news as execute_broker_security_news_query,
     execute_broker_transaction_details as execute_broker_transaction_details_query,
     execute_broker_transactions as execute_broker_transactions_query,
     execute_broker_watchlist as execute_broker_watchlist_query,
 };
-use crate::broker_shared::{ResolvedBrokerIds, resolve_broker_ids, validated_broker_input};
+use crate::broker_shared::validated_broker_input;
 use crate::cli::{
-    BrokerArgs, BrokerCommand, BrokerContextCommand, BrokerDerivativesCommand,
-    BrokerPortfolioGroupsCommand, BrokerPriceAlertsCommand, BrokerSavingsPlansCommand,
-    BrokerTradeCommand, BrokerTransactionCommand, BrokerWatchlistCommand,
+    BrokerArgs, BrokerCommand, BrokerDerivativesCommand, BrokerPortfolioGroupsCommand,
+    BrokerPriceAlertsCommand, BrokerSavingsPlansCommand, BrokerTradeCommand,
+    BrokerTransactionCommand, BrokerWatchlistCommand,
 };
 use crate::config::{AppConfig, EnvConfig, TargetEnv};
+use crate::decimal::normalize_numeric_decimal;
 use crate::graphql::{
     enforce_graphql_access_policy, execute_graphql, execute_graphql_once_with_headers,
 };
 use crate::helpers::{
     BROKER_ADD_CRYPTO_PRICE_ALERT_MUTATION, BROKER_ADD_PRICE_ALERT_MUTATION,
     BROKER_ADD_TO_WATCHLIST_MUTATION, BROKER_CREATE_OR_UPDATE_SAVINGS_PLAN_MUTATION,
-    BROKER_CRYPTO_PRICE_ALERTS_QUERY, BROKER_PRICE_ALERTS_QUERY,
-    BROKER_REMOVE_CRYPTO_PRICE_ALERT_MUTATION, BROKER_REMOVE_FROM_WATCHLIST_MUTATION,
-    BROKER_REMOVE_PRICE_ALERT_MUTATION, BROKER_REMOVE_SAVINGS_PLAN_MUTATION,
+    BROKER_REMOVE_FROM_WATCHLIST_MUTATION, BROKER_REMOVE_SAVINGS_PLAN_MUTATION,
     BROKER_SAVINGS_PLAN_BY_ISIN_QUERY, BROKER_SAVINGS_PLAN_CONFIG_QUERY,
     BROKER_SAVINGS_PLAN_EX_ANTE_COSTS_QUERY, SAVINGS_PLAN_EXECUTION_VENUE,
     broker_add_crypto_price_alert_variables, broker_add_price_alert_variables,
     broker_add_to_watchlist_variables, broker_create_or_update_savings_plan_variables,
-    broker_crypto_price_alerts_variables, broker_remove_from_watchlist_variables,
-    broker_remove_price_alert_variables, broker_remove_savings_plan_variables,
+    broker_remove_from_watchlist_variables, broker_remove_savings_plan_variables,
     broker_savings_plan_by_isin_variables, broker_savings_plan_config_variables,
     broker_savings_plan_ex_ante_cost_variables, project_broker_add_crypto_price_alert_response,
     project_broker_add_price_alert_response, project_broker_create_or_update_savings_plan_response,
-    project_broker_crypto_price_alerts_response, project_broker_remove_crypto_price_alert_response,
-    project_broker_remove_price_alert_response, project_broker_remove_savings_plan_response,
-    project_broker_savings_plan_by_isin_response,
+    project_broker_remove_savings_plan_response, project_broker_savings_plan_by_isin_response,
     project_broker_savings_plan_config_details_response,
     project_broker_savings_plan_ex_ante_costs_response, project_broker_watchlist_add_response,
     project_broker_watchlist_remove_response,
@@ -71,10 +73,6 @@ use crate::helpers::{
 use crate::identity::session_refresh::execute_with_refresh_retry;
 use crate::payload_fingerprint::checksum_for_payload;
 use crate::platform::EXECUTABLE_NAME;
-use crate::savings_plan_confirmation::{
-    SavingsPlanConfirmation, assert_preview_allowed, finalize_consumed, finalize_unknown,
-    load_pending as load_savings_plan_confirmation, start_submission, store_pending,
-};
 use crate::savings_plan_presentation::{
     COMPLIANCE_RULE_ID as SAVINGS_PLAN_COMPLIANCE_RULE_ID,
     PRESENTATION_FORMAT as SAVINGS_PLAN_PRESENTATION_FORMAT,
@@ -93,155 +91,15 @@ pub(crate) enum HumanBrokerOutput {
     Text(Vec<String>),
 }
 
-pub(crate) fn bootstrap_broker_context_after_login(
-    session_manager: &mut SessionManager,
-    env: TargetEnv,
-    env_cfg: &EnvConfig,
-    dpop_options: &crate::platform::dpop::DpopRuntimeOptions,
-) -> Result<BrokerContext> {
-    let stored = session_manager.load_required_active()?;
-    if stored.env != env {
-        bail!("No active session for {env} after login");
-    }
-    let mut session = stored.session;
-    let access_context = crate::graphql::GraphqlAccessContext::with_session_mode(stored.mode);
-
-    // Always bootstrap at least account_id from the authenticated session.
-    let mut context = BrokerContext {
-        account_id: session.person_id.clone(),
-        portfolio_id: None,
-    };
-
-    let person_id = session.person_id.clone();
-    if let Ok(response) = execute_with_refresh_retry(
-        session_manager,
-        env,
-        env_cfg,
-        &mut session,
-        access_context,
-        dpop_options,
-        |token| {
-            execute_graphql(
-                &env_cfg.graphql_url,
-                token,
-                RESOLVE_BROKER_IDS_QUERY,
-                &json!({ "id": person_id }),
-                Some("ResolveBrokerIds"),
-                access_context,
-                dpop_options,
-            )
-        },
-    ) {
-        if let Some(account_id) = response
-            .get("account")
-            .and_then(|v| v.get("id"))
-            .and_then(Value::as_str)
-            .filter(|v| !v.is_empty())
-        {
-            context.account_id = account_id.to_string();
-        }
-
-        let portfolio_ids = personal_portfolio_ids(&response).unwrap_or_default();
-
-        if portfolio_ids.len() == 1 {
-            context.portfolio_id = portfolio_ids.into_iter().next();
-        }
-    }
-
-    save_broker_context(context.clone())?;
-    Ok(context)
-}
-
-fn context_account_or_session_person_id(
-    session_manager: &SessionManager,
-    env: TargetEnv,
-) -> Result<String> {
-    if let Some(existing) = load_broker_context()?
-        && let Some(account_id) = Some(existing.account_id.trim()).filter(|v| !v.is_empty())
-    {
-        return Ok(account_id.to_string());
-    }
-
-    let stored = session_manager.load_required_active()?;
-    if stored.env != env {
-        bail!(
-            "Stored session belongs to {}, not {env}. Run '{EXECUTABLE_NAME} login' to replace it.",
-            stored.env
-        );
-    }
-    let session = stored.session;
-    let account_id = session.person_id.trim();
-    if account_id.is_empty() {
-        bail!("Broker context invalid: session person id must be a non-empty string");
-    }
-    Ok(account_id.to_string())
-}
-
 pub(crate) fn run_broker_command_human(
     args: BrokerArgs,
     config: &AppConfig,
     session_manager: &mut SessionManager,
 ) -> Result<HumanBrokerOutput> {
     match args.command {
-        BrokerCommand::Context(context_args) => match context_args.command {
-            BrokerContextCommand::Show(show_args) => {
-                resolve_active_env(session_manager)?;
-                let context = load_broker_context()?;
-                let path = context_file_path()?;
-                if show_args.json {
-                    Ok(HumanBrokerOutput::Json(
-                        json!({
-                            "context_file": path,
-                            "context": context,
-                        }),
-                        true,
-                    ))
-                } else {
-                    let mut lines = vec![format!("context_file: {}", path.display())];
-                    if let Some(ctx) = context {
-                        lines.push(format!("account_id: {}", ctx.account_id));
-                        lines.push(format!(
-                            "portfolio_id: {}",
-                            ctx.portfolio_id.unwrap_or_else(|| "<unset>".to_string())
-                        ));
-                    } else {
-                        lines.push("account_id: <unset>".to_string());
-                        lines.push("portfolio_id: <unset>".to_string());
-                    }
-                    Ok(HumanBrokerOutput::Text(lines))
-                }
-            }
-            BrokerContextCommand::Select(select_args) => {
-                let env = resolve_active_env(session_manager)?;
-                let portfolio_id = select_args.portfolio_id.trim();
-                if portfolio_id.is_empty() {
-                    bail!("Broker context invalid: --portfolio-id must be a non-empty string");
-                }
-                let account_id = context_account_or_session_person_id(session_manager, env)?;
-                let context = BrokerContext {
-                    account_id,
-                    portfolio_id: Some(portfolio_id.to_string()),
-                };
-                save_broker_context(context.clone())?;
-                let payload = json!({
-                    "context_file": context_file_path()?,
-                    "context": context,
-                    "saved": true,
-                });
-                if select_args.json {
-                    Ok(HumanBrokerOutput::Json(payload, true))
-                } else {
-                    Ok(HumanBrokerOutput::Text(vec![
-                        "Saved broker context.".to_string(),
-                        format!("account_id: {}", context.account_id),
-                        format!(
-                            "portfolio_id: {}",
-                            context.portfolio_id.as_deref().unwrap_or("<unset>")
-                        ),
-                    ]))
-                }
-            }
-        },
+        BrokerCommand::Context(args) => Ok(HumanBrokerOutput::Text(
+            context::execute(args.command, config, session_manager)?.render(),
+        )),
         BrokerCommand::Portfolios(portfolios_args) => {
             let payload =
                 execute_broker_portfolios_query(portfolios_args, config, session_manager)?;
@@ -475,6 +333,11 @@ pub(crate) fn run_broker_command_human(
                         execute_broker_price_alert_add(add_args, config, session_manager)?;
                     Ok(HumanBrokerOutput::Json(payload, compact))
                 }
+                Some(BrokerPriceAlertsCommand::Update(update_args)) => {
+                    let payload =
+                        execute_broker_price_alert_update(update_args, config, session_manager)?;
+                    Ok(HumanBrokerOutput::Json(payload, false))
+                }
                 Some(BrokerPriceAlertsCommand::Remove(remove_args)) => {
                     let compact = remove_args.json;
                     let payload =
@@ -585,33 +448,9 @@ pub(crate) fn run_broker_command_machine(
     session_manager: &mut SessionManager,
 ) -> Result<Value> {
     match args.command {
-        BrokerCommand::Context(context_args) => match context_args.command {
-            BrokerContextCommand::Show(_show_args) => {
-                let _env = resolve_active_env(session_manager)?;
-                Ok(json!({
-                    "context_file": context_file_path()?,
-                    "context": load_broker_context()?,
-                }))
-            }
-            BrokerContextCommand::Select(select_args) => {
-                let env = resolve_active_env(session_manager)?;
-                let portfolio_id = select_args.portfolio_id.trim();
-                if portfolio_id.is_empty() {
-                    bail!("Broker context invalid: --portfolio-id must be a non-empty string");
-                }
-                let account_id = context_account_or_session_person_id(session_manager, env)?;
-                let context = BrokerContext {
-                    account_id,
-                    portfolio_id: Some(portfolio_id.to_string()),
-                };
-                save_broker_context(context.clone())?;
-                Ok(json!({
-                    "context_file": context_file_path()?,
-                    "context": context,
-                    "saved": true,
-                }))
-            }
-        },
+        BrokerCommand::Context(args) => {
+            Ok(context::execute(args.command, config, session_manager)?.payload())
+        }
         BrokerCommand::Portfolios(args) => {
             execute_broker_portfolios_query(args, config, session_manager)
         }
@@ -725,6 +564,9 @@ pub(crate) fn run_broker_command_machine(
                 Some(BrokerPriceAlertsCommand::Add(add_args)) => {
                     execute_broker_price_alert_add(add_args, config, session_manager)
                 }
+                Some(BrokerPriceAlertsCommand::Update(update_args)) => {
+                    execute_broker_price_alert_update(update_args, config, session_manager)
+                }
                 Some(BrokerPriceAlertsCommand::Remove(remove_args)) => {
                     execute_broker_price_alert_remove(remove_args, config, session_manager)
                 }
@@ -779,43 +621,6 @@ pub(crate) fn run_broker_command_machine(
             }
         },
     }
-}
-
-fn render_broker_portfolios_text(payload: &Value) -> Vec<String> {
-    let status = payload
-        .pointer("/resolution/status")
-        .and_then(Value::as_str)
-        .unwrap_or("<unknown>");
-    let auto_resolved_portfolio_id = payload
-        .pointer("/resolution/auto_resolved_portfolio_id")
-        .and_then(Value::as_str);
-    let portfolios = payload
-        .get("portfolios")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-
-    let mut lines = vec![format!("resolution: {status}")];
-    if let Some(portfolio_id) = auto_resolved_portfolio_id {
-        lines.push(format!("auto_resolved_portfolio_id: {portfolio_id}"));
-    }
-    if portfolios.is_empty() {
-        lines.push("portfolios: <none>".to_string());
-    } else {
-        lines.push("portfolios:".to_string());
-        lines.extend(portfolios.iter().filter_map(|portfolio| {
-            portfolio
-                .get("portfolio_id")
-                .and_then(Value::as_str)
-                .map(|portfolio_id| format!("- {portfolio_id}"))
-        }));
-    }
-    if status == "selection_required" {
-        lines.push(
-            format!("Select one with `{EXECUTABLE_NAME} broker context select --portfolio-id <PORTFOLIO_ID>`."),
-        );
-    }
-    lines
 }
 
 pub(crate) fn execute_broker_overview(
@@ -1372,7 +1177,7 @@ fn render_broker_portfolio_chart_text(payload: &Value) -> Vec<String> {
         .flatten()
         .filter_map(|point| {
             let time = point.get("timestamp_utc")?.as_str()?;
-            Some((chrono::DateTime::parse_from_rfc3339(time).ok()?, point))
+            Some((crate::platform::timestamp::Timestamp::parse(time)?, point))
         })
         .collect::<Vec<_>>();
     // Stable sorting keeps equal-instant endpoints in backend order.
@@ -1527,7 +1332,7 @@ pub(crate) fn execute_broker_watchlist_add(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
+        config,
         args.portfolio_id.as_deref(),
     )?;
     let requested_isin = args.isin.trim().to_string();
@@ -1581,7 +1386,7 @@ pub(crate) fn execute_broker_watchlist_remove(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
+        config,
         args.portfolio_id.as_deref(),
     )?;
     let requested_isin = args.isin.trim().to_string();
@@ -1683,7 +1488,7 @@ pub(crate) fn execute_broker_price_alert_add(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
+        config,
         args.portfolio_id.as_deref(),
     )?;
     let input = validated_broker_input(&ids, false)?;
@@ -1769,314 +1574,6 @@ pub(crate) fn execute_broker_price_alert_add(
     }))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ResolvedPriceAlert {
-    Security { alert_id: String, isin: String },
-    Crypto { alert_id: String, ticker: String },
-}
-
-pub(crate) fn execute_broker_price_alert_remove(
-    args: crate::cli::BrokerPriceAlertRemoveArgs,
-    config: &AppConfig,
-    session_manager: &mut SessionManager,
-) -> Result<Value> {
-    let dpop_options = crate::channel::current_dpop_runtime_options(config);
-    let dpop_options = &dpop_options;
-    let env = resolve_active_env(session_manager)?;
-    let env_cfg = crate::channel::current_env_config();
-    let loaded = load_active_session(session_manager, env, &env_cfg, dpop_options)?;
-    let mut session = loaded.session;
-    let access_context = loaded.access_context;
-    let ids = resolve_broker_ids(
-        session_manager,
-        env,
-        &env_cfg,
-        &mut session,
-        access_context,
-        dpop_options,
-        args.portfolio_id.as_deref(),
-    )?;
-    let input = validated_broker_input(&ids, false)?;
-    let requested_alert_id = args.alert_id.trim().to_string();
-
-    let resolved = lookup_price_alert_by_id(
-        session_manager,
-        env,
-        &env_cfg,
-        &mut session,
-        access_context,
-        dpop_options,
-        &input,
-        requested_alert_id.as_str(),
-    )?;
-
-    let projected = match resolved {
-        ResolvedPriceAlert::Security { alert_id, isin } => {
-            let variables = broker_remove_price_alert_variables(&ids.portfolio_id, &alert_id)?;
-            let response = execute_with_refresh_retry(
-                session_manager,
-                env,
-                &env_cfg,
-                &mut session,
-                access_context,
-                dpop_options,
-                |token| {
-                    execute_graphql(
-                        &env_cfg.graphql_url,
-                        token,
-                        BROKER_REMOVE_PRICE_ALERT_MUTATION,
-                        &variables,
-                        Some("BrokerRemovePriceAlert"),
-                        access_context,
-                        dpop_options,
-                    )
-                },
-            )?;
-            project_broker_remove_price_alert_response(&alert_id, &isin, &response)?
-        }
-        ResolvedPriceAlert::Crypto { alert_id, ticker } => {
-            let variables = broker_remove_price_alert_variables(&ids.portfolio_id, &alert_id)?;
-            let response = execute_with_refresh_retry(
-                session_manager,
-                env,
-                &env_cfg,
-                &mut session,
-                access_context,
-                dpop_options,
-                |token| {
-                    execute_graphql(
-                        &env_cfg.graphql_url,
-                        token,
-                        BROKER_REMOVE_CRYPTO_PRICE_ALERT_MUTATION,
-                        &variables,
-                        Some("BrokerRemoveCryptoPriceAlert"),
-                        access_context,
-                        dpop_options,
-                    )
-                },
-            )?;
-            project_broker_remove_crypto_price_alert_response(&alert_id, &ticker, &response)?
-        }
-    };
-
-    Ok(json!({
-        "account_id": ids.account_id,
-        "portfolio_id": ids.portfolio_id,
-        "resolution": {
-            "account": ids.account_source,
-            "portfolio": ids.portfolio_source,
-        },
-        "result": projected,
-    }))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn lookup_price_alert_by_id(
-    session_manager: &mut SessionManager,
-    env: TargetEnv,
-    env_cfg: &EnvConfig,
-    session: &mut Session,
-    access_context: crate::graphql::GraphqlAccessContext,
-    dpop_options: &crate::platform::dpop::DpopRuntimeOptions,
-    input: &crate::helpers::BrokerInput,
-    requested_alert_id: &str,
-) -> Result<ResolvedPriceAlert> {
-    let requested_alert_id = requested_alert_id.trim();
-    if requested_alert_id.is_empty() {
-        bail!("Broker input invalid: field 'alert_id' must be a non-empty string");
-    }
-
-    let security_variables = crate::helpers::broker_price_alerts_variables(input, false)?;
-    let security_response = execute_with_refresh_retry(
-        session_manager,
-        env,
-        env_cfg,
-        session,
-        access_context,
-        dpop_options,
-        |token| {
-            execute_graphql(
-                &env_cfg.graphql_url,
-                token,
-                BROKER_PRICE_ALERTS_QUERY,
-                &security_variables,
-                Some("BrokerPriceAlerts"),
-                access_context,
-                dpop_options,
-            )
-        },
-    )?;
-    let security_projected =
-        project_broker_security_price_alerts_response(input, &security_response)?;
-
-    let security_items = security_projected
-        .get("items")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            anyhow!("Broker response invalid: missing projected security price-alert items")
-        })?
-        .to_vec();
-
-    resolve_price_alert_lookup_with_crypto_loader(requested_alert_id, &security_items, || {
-        let crypto_variables = broker_crypto_price_alerts_variables(input)?;
-        let crypto_response = execute_with_refresh_retry(
-            session_manager,
-            env,
-            env_cfg,
-            session,
-            access_context,
-            dpop_options,
-            |token| {
-                execute_graphql(
-                    &env_cfg.graphql_url,
-                    token,
-                    BROKER_CRYPTO_PRICE_ALERTS_QUERY,
-                    &crypto_variables,
-                    Some("BrokerCryptoPriceAlerts"),
-                    access_context,
-                    dpop_options,
-                )
-            },
-        )?;
-        let crypto_projected =
-            project_broker_crypto_price_alerts_response(input, &crypto_response)?;
-        let crypto_items = crypto_projected
-            .get("items")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                anyhow!("Broker response invalid: missing projected crypto price-alert items")
-            })?
-            .to_vec();
-
-        Ok(crypto_items)
-    })
-}
-
-fn project_broker_security_price_alerts_response(
-    input: &crate::helpers::BrokerInput,
-    response: &Value,
-) -> Result<Value> {
-    crate::helpers::project_broker_price_alerts_response(input, false, response)
-}
-
-fn resolve_price_alert_lookup_with_crypto_loader<F>(
-    requested_alert_id: &str,
-    security_items: &[Value],
-    load_crypto_items: F,
-) -> Result<ResolvedPriceAlert>
-where
-    F: FnOnce() -> Result<Vec<Value>>,
-{
-    let requested_alert_id = requested_alert_id.trim();
-    if requested_alert_id.is_empty() {
-        bail!("Broker input invalid: field 'alert_id' must be a non-empty string");
-    }
-
-    if let Some(alert) = find_security_price_alert_match(security_items, requested_alert_id)? {
-        return Ok(alert);
-    }
-
-    let crypto_items = load_crypto_items()?;
-    resolve_price_alert_lookup_from_items(requested_alert_id, security_items, &crypto_items)
-}
-
-fn resolve_price_alert_lookup_from_items(
-    requested_alert_id: &str,
-    security_items: &[Value],
-    crypto_items: &[Value],
-) -> Result<ResolvedPriceAlert> {
-    let requested_alert_id = requested_alert_id.trim();
-    if requested_alert_id.is_empty() {
-        bail!("Broker input invalid: field 'alert_id' must be a non-empty string");
-    }
-
-    let security_match = find_security_price_alert_match(security_items, requested_alert_id)?;
-    let crypto_match = find_crypto_price_alert_match(crypto_items, requested_alert_id)?;
-
-    match (security_match, crypto_match) {
-        (Some(_), Some(_)) => Err(anyhow!(
-            "Broker response invalid: price alert '{requested_alert_id}' matched multiple alert kinds in the active portfolio"
-        )),
-        (Some(alert), None) => Ok(alert),
-        (None, Some(alert)) => Ok(alert),
-        (None, None) => bail!(
-            "Broker input invalid: price alert '{requested_alert_id}' was not found in the active portfolio"
-        ),
-    }
-}
-
-fn find_security_price_alert_match(
-    items: &[Value],
-    requested_alert_id: &str,
-) -> Result<Option<ResolvedPriceAlert>> {
-    let mut matches = items
-        .iter()
-        .filter(|item| item.get("alert_id").and_then(Value::as_str) == Some(requested_alert_id));
-
-    let first = match matches.next() {
-        Some(item) => item,
-        None => return Ok(None),
-    };
-
-    if matches.next().is_some() {
-        return Err(anyhow!(
-            "Broker response invalid: price alert '{requested_alert_id}' matched multiple security alerts in the active portfolio"
-        ));
-    }
-
-    let isin = first
-        .get("isin")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            anyhow!(
-                "Broker response invalid: security price alert '{requested_alert_id}' is missing isin"
-            )
-        })?;
-
-    Ok(Some(ResolvedPriceAlert::Security {
-        alert_id: requested_alert_id.to_string(),
-        isin: isin.to_string(),
-    }))
-}
-
-fn find_crypto_price_alert_match(
-    items: &[Value],
-    requested_alert_id: &str,
-) -> Result<Option<ResolvedPriceAlert>> {
-    let mut matches = items
-        .iter()
-        .filter(|item| item.get("alert_id").and_then(Value::as_str) == Some(requested_alert_id));
-
-    let first = match matches.next() {
-        Some(item) => item,
-        None => return Ok(None),
-    };
-
-    if matches.next().is_some() {
-        return Err(anyhow!(
-            "Broker response invalid: price alert '{requested_alert_id}' matched multiple crypto alerts in the active portfolio"
-        ));
-    }
-
-    let ticker = first
-        .get("ticker")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            anyhow!(
-                "Broker response invalid: crypto price alert '{requested_alert_id}' is missing ticker"
-            )
-        })?;
-
-    Ok(Some(ResolvedPriceAlert::Crypto {
-        alert_id: requested_alert_id.to_string(),
-        ticker: ticker.to_string(),
-    }))
-}
-
 pub(crate) fn execute_broker_cash_breakdown(
     args: crate::cli::BrokerCashBreakdownArgs,
     config: &AppConfig,
@@ -2126,6 +1623,7 @@ fn load_broker_savings_plan_config_response(
     let access_context = loaded.access_context;
 
     load_broker_savings_plan_config_response_with_session(
+        config,
         session_manager,
         env,
         &env_cfg,
@@ -2139,6 +1637,7 @@ fn load_broker_savings_plan_config_response(
 
 #[allow(clippy::too_many_arguments)]
 fn load_broker_savings_plan_config_response_with_session(
+    config: &AppConfig,
     session_manager: &mut SessionManager,
     env: TargetEnv,
     env_cfg: &EnvConfig,
@@ -2159,7 +1658,7 @@ fn load_broker_savings_plan_config_response_with_session(
         env_cfg,
         session,
         access_context,
-        dpop_options,
+        config,
         portfolio_id,
     )?;
     let input = validated_broker_input(&ids, false)?;
@@ -2276,6 +1775,7 @@ fn execute_broker_savings_plan_add_phase1(
     let mut session = loaded_session.session;
     let access_context = loaded_session.access_context;
     let prepared = prepare_savings_plan_add(
+        config,
         &args,
         session_manager,
         env,
@@ -2353,11 +1853,13 @@ fn execute_broker_savings_plan_add_phase2(
             env.as_str()
         );
     }
+    crate::broker::portfolios::validate_id(config, &stored.portfolio_id)?;
     let env_cfg = crate::channel::current_env_config();
     let loaded_session = load_active_session(session_manager, env, &env_cfg, dpop_options)?;
     let mut session = loaded_session.session;
     let access_context = loaded_session.access_context;
     let prepared = prepare_savings_plan_add(
+        config,
         &args,
         session_manager,
         env,
@@ -2510,6 +2012,7 @@ fn execute_broker_savings_plan_add_phase2(
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_savings_plan_add(
+    config: &AppConfig,
     args: &crate::cli::BrokerSavingsPlanAddArgs,
     session_manager: &mut SessionManager,
     env: TargetEnv,
@@ -2519,6 +2022,7 @@ fn prepare_savings_plan_add(
     dpop_options: &crate::platform::dpop::DpopRuntimeOptions,
 ) -> Result<PreparedSavingsPlanAdd> {
     let loaded_config = load_broker_savings_plan_config_response_with_session(
+        config,
         session_manager,
         env,
         env_cfg,
@@ -2592,7 +2096,7 @@ fn prepare_savings_plan_add(
         "input": requested_savings_plan_input(args, isin.as_str(), amount.as_str()),
         "effective_configuration": effective_configuration,
         "cost_venue": SAVINGS_PLAN_EXECUTION_VENUE,
-        "ex_ante_costs": costs,
+        "ex_ante_costs": canonicalize_savings_plan_cost_numbers(&costs),
     });
     let snapshot_checksum = checksum_for_payload(&snapshot);
     Ok(PreparedSavingsPlanAdd {
@@ -2605,6 +2109,46 @@ fn prepare_savings_plan_add(
         snapshot,
         snapshot_checksum,
     })
+}
+
+fn canonicalize_savings_plan_cost_numbers(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .map(|(key, child)| {
+                    let canonicalized = if matches!(key.as_str(), "amount" | "percentage") {
+                        canonicalize_savings_plan_cost_leaf(child)
+                    } else {
+                        canonicalize_savings_plan_cost_numbers(child)
+                    };
+                    (key.clone(), canonicalized)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(canonicalize_savings_plan_cost_numbers)
+                .collect(),
+        ),
+        Value::Number(number) => normalize_numeric_decimal(&number.to_string())
+            .and_then(|normalized| serde_json::from_str::<Value>(&normalized).ok())
+            .filter(|normalized| normalized.is_number())
+            .unwrap_or_else(|| value.clone()),
+        _ => value.clone(),
+    }
+}
+
+fn canonicalize_savings_plan_cost_leaf(value: &Value) -> Value {
+    let raw = match value {
+        Value::Number(number) => number.to_string(),
+        Value::String(raw) => raw.trim().to_string(),
+        _ => return value.clone(),
+    };
+    normalize_numeric_decimal(&raw)
+        .map(Value::String)
+        .unwrap_or_else(|| value.clone())
 }
 
 fn effective_savings_plan_config_value(config: &ResolvedSavingsPlanAddConfig) -> Value {
@@ -2670,7 +2214,7 @@ fn ensure_phase2_savings_plan_matches(
 }
 
 fn savings_plan_unknown_submission_error<T>(
-    started: &crate::savings_plan_confirmation::StartedSavingsPlanSubmission,
+    started: &crate::broker::savings_plans::confirmation::StartedSavingsPlanSubmission,
     error: anyhow::Error,
 ) -> Result<T> {
     let _ = finalize_unknown(started, current_epoch_seconds());
@@ -2853,7 +2397,7 @@ pub(crate) fn execute_broker_savings_plan_remove(
         &env_cfg,
         &mut session,
         access_context,
-        dpop_options,
+        config,
         args.portfolio_id.as_deref(),
     )?;
 
@@ -3360,73 +2904,6 @@ mod tests {
     use mockito::Server;
     use serde_json::json;
 
-    #[test]
-    fn broker_portfolios_text_covers_none_available() {
-        let lines = render_broker_portfolios_text(&json!({
-            "portfolios": [],
-            "resolution": {
-                "status": "none_available",
-                "auto_resolved_portfolio_id": null,
-            },
-        }));
-
-        assert_eq!(
-            lines,
-            vec![
-                "resolution: none_available".to_string(),
-                "portfolios: <none>".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn broker_portfolios_text_covers_auto_resolved() {
-        let lines = render_broker_portfolios_text(&json!({
-            "portfolios": [{"portfolio_id": "portfolio-1"}],
-            "resolution": {
-                "status": "auto_resolved",
-                "auto_resolved_portfolio_id": "portfolio-1",
-            },
-        }));
-
-        assert_eq!(
-            lines,
-            vec![
-                "resolution: auto_resolved".to_string(),
-                "auto_resolved_portfolio_id: portfolio-1".to_string(),
-                "portfolios:".to_string(),
-                "- portfolio-1".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn broker_portfolios_text_covers_selection_required() {
-        let lines = render_broker_portfolios_text(&json!({
-            "portfolios": [
-                {"portfolio_id": "portfolio-1"},
-                {"portfolio_id": "portfolio-2"},
-            ],
-            "resolution": {
-                "status": "selection_required",
-                "auto_resolved_portfolio_id": null,
-            },
-        }));
-
-        assert_eq!(
-            lines,
-            vec![
-                "resolution: selection_required".to_string(),
-                "portfolios:".to_string(),
-                "- portfolio-1".to_string(),
-                "- portfolio-2".to_string(),
-                format!(
-                    "Select one with `{EXECUTABLE_NAME} broker context select --portfolio-id <PORTFOLIO_ID>`."
-                ),
-            ]
-        );
-    }
-
     fn sample_args() -> crate::cli::BrokerSavingsPlanAddArgs {
         crate::cli::BrokerSavingsPlanAddArgs {
             portfolio_id: None,
@@ -3501,6 +2978,13 @@ mod tests {
             "fiveYearsCosts": {"amount": "4", "percentage": "0.4"},
             "incidentalCosts": null
         })
+    }
+
+    fn sample_savings_plan_costs_with_entry_total_amount(raw: &str) -> Value {
+        let mut costs = sample_savings_plan_costs();
+        costs["entryCosts"]["total"]["amount"] =
+            serde_json::from_str(raw).expect("valid numeric cost token");
+        costs
     }
 
     fn sample_savings_plan_config_response() -> &'static str {
@@ -3774,15 +3258,29 @@ mod tests {
             ))
             .expect(2)
             .create();
-        let costs_mock = server
+        let phase1_costs_mock = server
             .mock("POST", "/")
             .match_body(mockito::Matcher::Regex(
                 "BrokerSavingsPlanExAnteCost".to_string(),
             ))
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(savings_plan_cost_response(sample_savings_plan_costs()))
-            .expect(2)
+            .with_body(savings_plan_cost_response(
+                sample_savings_plan_costs_with_entry_total_amount("0.12"),
+            ))
+            .expect(1)
+            .create();
+        let phase2_costs_mock = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(
+                "BrokerSavingsPlanExAnteCost".to_string(),
+            ))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(savings_plan_cost_response(
+                sample_savings_plan_costs_with_entry_total_amount("\"1.2e-1\""),
+            ))
+            .expect(1)
             .create();
         let mutation_mock = server
             .mock("POST", "/")
@@ -3860,6 +3358,11 @@ mod tests {
             .as_str()
             .expect("confirmation id")
             .to_string();
+        assert_eq!(
+            preview["result"]["ex_ante_costs"]["entryCosts"]["total"]["amount"],
+            json!(0.12),
+            "snapshot canonicalization must not rewrite displayed costs"
+        );
         let mut phase2 = sample_args();
         phase2.portfolio_id = Some("portfolio-1".to_string());
         phase2.day_of_month = Some(1);
@@ -3892,13 +3395,23 @@ mod tests {
         );
 
         config_mock.assert();
-        costs_mock.assert();
+        phase1_costs_mock.assert();
+        phase2_costs_mock.assert();
         mutation_mock.assert();
         readback_mock.assert();
     }
 
     #[test]
+    fn savings_plan_confirmation_rejects_genuine_cost_changes_before_submission() {
+        assert_savings_plan_confirmation_rejects_drift("2026-09", "0.13");
+    }
+
+    #[test]
     fn savings_plan_confirmation_rejects_selected_day_month_drift_before_submission() {
+        assert_savings_plan_confirmation_rejects_drift("2026-10", "0.12");
+    }
+
+    fn assert_savings_plan_confirmation_rejects_drift(fresh_month: &str, fresh_cost: &str) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut server = Server::new();
         let _channel_guard = TestChannelGuard::for_server(&server);
@@ -3907,7 +3420,7 @@ mod tests {
             r#"[{ "yearMonth": "2026-09", "isAvailable": true }]"#,
         );
         let phase2_config = selected_day_savings_plan_config_response(
-            r#"[{ "yearMonth": "2026-10", "isAvailable": true }]"#,
+            &json!([{"yearMonth": fresh_month, "isAvailable": true}]).to_string(),
         );
         let phase1_config_mock = server
             .mock("POST", "/")
@@ -3929,16 +3442,23 @@ mod tests {
             .with_body(phase2_config)
             .expect(1)
             .create();
-        let costs_mock = server
-            .mock("POST", "/")
-            .match_body(mockito::Matcher::Regex(
-                "BrokerSavingsPlanExAnteCost".to_string(),
-            ))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(savings_plan_cost_response(sample_savings_plan_costs()))
-            .expect(2)
-            .create();
+        let costs_mocks: Vec<_> = ["0.12", fresh_cost]
+            .into_iter()
+            .map(|cost| {
+                server
+                    .mock("POST", "/")
+                    .match_body(mockito::Matcher::Regex(
+                        "BrokerSavingsPlanExAnteCost".to_string(),
+                    ))
+                    .with_status(200)
+                    .with_header("content-type", "application/json")
+                    .with_body(savings_plan_cost_response(
+                        sample_savings_plan_costs_with_entry_total_amount(cost),
+                    ))
+                    .expect(1)
+                    .create()
+            })
+            .collect();
         let mutation_mock = server
             .mock("POST", "/")
             .match_body(mockito::Matcher::Regex(
@@ -3966,7 +3486,7 @@ mod tests {
         phase2.day_of_month = Some(1);
         phase2.confirm = Some(confirmation_id.clone());
         let err = execute_broker_savings_plan_add(phase2, &config, &mut session_manager)
-            .expect_err("fresh selected schedule drift must fail before submission");
+            .expect_err("cost or schedule drift must fail before submission");
         assert!(
             err.to_string()
                 .contains("SAVINGS_PLAN_CONFIRMATION_FIELDS_MISMATCH:")
@@ -3976,8 +3496,84 @@ mod tests {
 
         phase1_config_mock.assert();
         phase2_config_mock.assert();
-        costs_mock.assert();
+        for mock in costs_mocks {
+            mock.assert();
+        }
         mutation_mock.assert();
+    }
+
+    #[test]
+    fn savings_plan_confirmation_rechecks_stored_and_current_portfolio_access() {
+        for deny_stored in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut server = Server::new();
+            let _channel = TestChannelGuard::for_server(&server);
+            let _dir = EnvGuard::set("SC_CONFIG_DIR", tmp.path().to_string_lossy().into());
+            let mut config = sample_runtime_config();
+            ensure_runtime_dpop_key(&config);
+            let mut sessions = file_session_manager(&tmp);
+            save_active_test_session(&mut sessions, &config);
+            crate::broker_context::save_context(crate::broker_context::BrokerContext {
+                account_id: "person-1".into(),
+                portfolio_id: Some("portfolio-1".into()),
+            })
+            .unwrap();
+            let configuration = server
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::Regex("BrokerSavingsPlanConfig".into()))
+                .with_body(sample_savings_plan_config_response())
+                .expect(1)
+                .create();
+            let costs = server
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::Regex(
+                    "BrokerSavingsPlanExAnteCost".into(),
+                ))
+                .with_body(savings_plan_cost_response(sample_savings_plan_costs()))
+                .expect(1)
+                .create();
+            let preview =
+                execute_broker_savings_plan_add(sample_args(), &config, &mut sessions).unwrap();
+            configuration.assert();
+            configuration.remove();
+            costs.assert();
+            costs.remove();
+            let before = std::fs::read(tmp.path().join("savings_plan_confirmation.json")).unwrap();
+            config.access_controls = Some(crate::config::AccessControlsConfig {
+                allowed_broker_portfolio_ids: Some(vec![
+                    if deny_stored {
+                        "portfolio-2"
+                    } else {
+                        "portfolio-1"
+                    }
+                    .into(),
+                ]),
+            });
+            crate::broker_context::save_context(crate::broker_context::BrokerContext {
+                account_id: "person-1".into(),
+                portfolio_id: Some("portfolio-2".into()),
+            })
+            .unwrap();
+            let no_requests = server.mock("POST", "/").expect(0).create();
+            let mut confirm = sample_args();
+            confirm.confirm = Some(
+                preview["result"]["confirmation"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+            );
+            let error =
+                execute_broker_savings_plan_add(confirm, &config, &mut sessions).unwrap_err();
+            assert_eq!(
+                crate::machine::classify_error(&error).code,
+                "broker_portfolio_not_allowed"
+            );
+            assert_eq!(
+                std::fs::read(tmp.path().join("savings_plan_confirmation.json")).unwrap(),
+                before
+            );
+            no_requests.assert();
+        }
     }
 
     #[test]
@@ -4490,6 +4086,7 @@ mod tests {
                 pkcs11: None,
             },
             trade_controls: None,
+            access_controls: None,
         }
     }
 
@@ -4554,7 +4151,7 @@ mod tests {
             &env_cfg,
             &mut session,
             crate::graphql::GraphqlAccessContext::default(),
-            &crate::channel::current_dpop_runtime_options(&config),
+            &config,
             None,
         )
         .expect("resolve broker ids");
@@ -4600,7 +4197,7 @@ mod tests {
             &env_cfg,
             &mut session,
             crate::graphql::GraphqlAccessContext::default(),
-            &crate::channel::current_dpop_runtime_options(&config),
+            &config,
             None,
         ) {
             Ok(_) => panic!("multiple portfolios should fail closed"),
@@ -4612,120 +4209,6 @@ mod tests {
         assert!(message.contains("multiple portfolios found [p-1, p-2]"));
         assert!(message.contains("Provide --portfolio-id"));
         resolve_mock.assert();
-    }
-
-    #[test]
-    fn resolve_price_alert_lookup_from_items_resolves_security_match() {
-        let security_items = vec![json!({
-            "alert_id": "alert-1",
-            "isin": "US0378331005"
-        })];
-        let crypto_items = vec![];
-
-        let resolved =
-            resolve_price_alert_lookup_from_items("alert-1", &security_items, &crypto_items)
-                .expect("resolved");
-
-        assert_eq!(
-            resolved,
-            ResolvedPriceAlert::Security {
-                alert_id: "alert-1".to_string(),
-                isin: "US0378331005".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn resolve_price_alert_lookup_from_items_routes_crypto_match() {
-        let security_items = vec![];
-        let crypto_items = vec![json!({
-            "alert_id": "alert-1",
-            "ticker": "BTC"
-        })];
-
-        let resolved =
-            resolve_price_alert_lookup_from_items("alert-1", &security_items, &crypto_items)
-                .expect("resolved");
-
-        assert_eq!(
-            resolved,
-            ResolvedPriceAlert::Crypto {
-                alert_id: "alert-1".to_string(),
-                ticker: "BTC".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn resolve_price_alert_lookup_from_items_rejects_unknown_id() {
-        let err = resolve_price_alert_lookup_from_items("missing", &[], &[]).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("was not found in the active portfolio")
-        );
-    }
-
-    #[test]
-    fn resolve_price_alert_lookup_from_items_rejects_duplicate_cross_kind_matches() {
-        let security_items = vec![json!({
-            "alert_id": "alert-1",
-            "isin": "US0378331005"
-        })];
-        let crypto_items = vec![json!({
-            "alert_id": "alert-1",
-            "ticker": "BTC"
-        })];
-
-        let err = resolve_price_alert_lookup_from_items("alert-1", &security_items, &crypto_items)
-            .unwrap_err();
-        assert!(err.to_string().contains("matched multiple alert kinds"));
-    }
-
-    #[test]
-    fn resolve_price_alert_lookup_with_crypto_loader_short_circuits_after_security_match() {
-        let security_items = vec![json!({
-            "alert_id": "alert-1",
-            "isin": "US0378331005"
-        })];
-
-        let resolved = resolve_price_alert_lookup_with_crypto_loader(
-            "alert-1",
-            &security_items,
-            || -> Result<Vec<Value>> {
-                panic!("crypto lookup should not run when security already matched");
-            },
-        )
-        .expect("resolved");
-
-        assert_eq!(
-            resolved,
-            ResolvedPriceAlert::Security {
-                alert_id: "alert-1".to_string(),
-                isin: "US0378331005".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn resolve_price_alert_lookup_with_crypto_loader_uses_crypto_when_security_missing() {
-        let security_items = vec![];
-
-        let resolved =
-            resolve_price_alert_lookup_with_crypto_loader("alert-1", &security_items, || {
-                Ok(vec![json!({
-                    "alert_id": "alert-1",
-                    "ticker": "BTC"
-                })])
-            })
-            .expect("resolved");
-
-        assert_eq!(
-            resolved,
-            ResolvedPriceAlert::Crypto {
-                alert_id: "alert-1".to_string(),
-                ticker: "BTC".to_string(),
-            }
-        );
     }
 
     #[test]

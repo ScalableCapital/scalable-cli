@@ -1,14 +1,12 @@
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
-use crate::broker::trade::confirmation::ConfirmationPhase1Input;
-use crate::platform::EXECUTABLE_NAME;
 #[cfg(test)]
 use crate::trade::NumberOfShares;
 use crate::trade::{TradeComplianceDecision, TradeSide};
-use crate::trade_execution::{
-    ORDER_SIDE_BUY, ORDER_SIDE_SELL, PreparedTrade, canonical_decimal_from_f64,
-};
+#[cfg(test)]
+use crate::trade_execution::canonical_decimal_from_f64;
+use crate::trade_execution::{ORDER_SIDE_BUY, ORDER_SIDE_SELL, PreparedTrade};
 use crate::trade_venue::display_venue_label as display_venue_label_from_table;
 
 #[derive(Clone, Copy)]
@@ -863,58 +861,6 @@ fn build_price_warnings(prepared: &PreparedTrade) -> Value {
     json!({ "items": items })
 }
 
-fn append_phase1_sizing_argument(cmd: &mut String, phase1_input: &ConfirmationPhase1Input) {
-    if let Some(amount) = phase1_input.amount.as_deref() {
-        cmd.push_str(&format!(" --amount {amount}"));
-    } else if let Some(shares) = phase1_input.shares.as_deref() {
-        cmd.push_str(&format!(" --shares {shares}"));
-    }
-}
-
-pub(crate) fn build_phase2_command_template(
-    confirmation_id: &str,
-    phase1_input: &ConfirmationPhase1Input,
-    requires_appropriateness_warning_acknowledgement: bool,
-    json_mode: bool,
-) -> String {
-    let mut cmd = build_phase1_command_template(phase1_input, false);
-    cmd.push_str(&format!(" --confirm {confirmation_id}"));
-    if requires_appropriateness_warning_acknowledgement {
-        cmd.push_str(" --acknowledge-appropriateness-warning");
-    }
-    if json_mode {
-        cmd.push_str(" --json");
-    }
-    cmd
-}
-
-pub(crate) fn build_phase1_command_template(
-    phase1_input: &ConfirmationPhase1Input,
-    json_mode: bool,
-) -> String {
-    let mut cmd = format!(
-        "{EXECUTABLE_NAME} broker trade {} --isin {} --order-type {}",
-        phase1_input.side, phase1_input.isin, phase1_input.order_type
-    );
-    append_phase1_sizing_argument(&mut cmd, phase1_input);
-    if let Some(venue) = phase1_input.venue.as_deref() {
-        cmd.push_str(&format!(" --venue {venue}"));
-    }
-    if let Some(limit_price) = phase1_input.limit_price.as_deref() {
-        cmd.push_str(&format!(" --limit-price {limit_price}"));
-    }
-    if let Some(stop_price) = phase1_input.stop_price.as_deref() {
-        cmd.push_str(&format!(" --stop-price {stop_price}"));
-    }
-    if let Some(trailing) = &phase1_input.trailing_stop {
-        cmd.push_str(&format!(" {} {}", trailing.flag(), trailing.offset_str()));
-    }
-    if json_mode {
-        cmd.push_str(" --json");
-    }
-    cmd
-}
-
 pub(crate) fn build_suitability_payload(decision: &TradeComplianceDecision) -> Value {
     json!({
         "source": decision.source_kind.as_str(),
@@ -998,8 +944,8 @@ pub(crate) fn build_result_payload(
             "estimate_price_basis": prepared.estimate_price_basis,
             "estimate_price": &prepared.estimate_price,
             "shares": &prepared.number_of_shares_str,
-            "estimated_order_volume_raw": canonical_decimal_from_f64(prepared.estimated_order_volume_raw),
-            "estimated_order_volume": canonical_decimal_from_f64(prepared.estimated_order_volume),
+            "estimated_order_volume_raw": crate::trade_execution::format_order_volume(prepared.estimated_order_volume_exact, prepared.estimated_order_volume_raw),
+            "estimated_order_volume": crate::trade_execution::format_order_volume(prepared.estimated_order_volume_exact, prepared.estimated_order_volume),
             "is_whole_position_sold": prepared.is_whole_position_sold,
         },
         "tradability": {
@@ -1699,6 +1645,12 @@ fn render_trade_prefix_lines(payload: &Value, buy: bool) -> Vec<String> {
         format!("order_submitted: {order_submitted}"),
         format!("order_id: {order_id}"),
     ]);
+    if let Some(warning) = payload
+        .pointer("/result/order_submission/persistence_warning")
+        .and_then(Value::as_str)
+    {
+        lines.push(format!("warning: {warning}"));
+    }
     if let Some(ask_price) = ask_price {
         lines.push(format!("quote_ask_price: {ask_price} {currency}"));
     }
@@ -1767,41 +1719,6 @@ mod tests {
     use crate::trade::TradeTradabilityGate;
     use crate::trade_execution::TradeIntent;
     use crate::trade_venue::VENUE_LABEL_SEIX;
-
-    fn sample_phase1_input(side: &str) -> ConfirmationPhase1Input {
-        let (amount, shares) = match side {
-            "buy" => (Some("500".to_string()), None),
-            "sell" => (None, Some("9".to_string())),
-            other => panic!("unsupported sample side {other}"),
-        };
-        ConfirmationPhase1Input {
-            side: side.to_string(),
-            isin: "DE0007100000".to_string(),
-            amount,
-            shares,
-            venue: Some("SEIX".to_string()),
-            order_type: "stop-limit".to_string(),
-            limit_price: Some("48.50".to_string()),
-            stop_price: Some("47.00".to_string()),
-            trailing_stop: None,
-            initial_stop_price: None,
-        }
-    }
-
-    fn sample_phase1_input_buy_shares() -> ConfirmationPhase1Input {
-        ConfirmationPhase1Input {
-            side: "buy".to_string(),
-            isin: "DE0007100000".to_string(),
-            amount: None,
-            shares: Some("9".to_string()),
-            venue: Some("SEIX".to_string()),
-            order_type: "stop-limit".to_string(),
-            limit_price: Some("48.50".to_string()),
-            stop_price: Some("47.00".to_string()),
-            trailing_stop: None,
-            initial_stop_price: None,
-        }
-    }
 
     fn sample_prepared_trade(side: TradeSide) -> PreparedTrade {
         let (
@@ -1872,6 +1789,7 @@ mod tests {
                     crate::broker::trade::SellQuantity::parse("9").unwrap(),
                 ),
                 partial_fractional_enabled: None,
+                fractional: Default::default(),
             },
             compliance_decision: crate::trade::TradeComplianceDecision::not_required(),
             warning_json: Value::Null,
@@ -1903,6 +1821,7 @@ mod tests {
             is_whole_position_sold: false,
             estimated_order_volume_raw: 454.1049,
             estimated_order_volume: 454.1049,
+            estimated_order_volume_exact: None,
             ex_ante_costs: json!({
                 "id": "cost-id",
                 "entryCosts": {
@@ -2058,56 +1977,6 @@ mod tests {
     }
 
     #[test]
-    fn phase1_command_template_places_json_at_end() {
-        let template = build_phase1_command_template(&sample_phase1_input("buy"), true);
-
-        assert_eq!(
-            template,
-            format!(
-                "{EXECUTABLE_NAME} broker trade buy --isin DE0007100000 --order-type stop-limit --amount 500 --venue SEIX --limit-price 48.50 --stop-price 47.00 --json"
-            )
-        );
-    }
-
-    #[test]
-    fn phase2_command_template_includes_confirm_before_json() {
-        let template =
-            build_phase2_command_template("scb1_test", &sample_phase1_input("sell"), false, true);
-
-        assert_eq!(
-            template,
-            format!(
-                "{EXECUTABLE_NAME} broker trade sell --isin DE0007100000 --order-type stop-limit --shares 9 --venue SEIX --limit-price 48.50 --stop-price 47.00 --confirm scb1_test --json"
-            )
-        );
-    }
-
-    #[test]
-    fn phase2_command_template_includes_acknowledge_appropriateness_warning_when_required() {
-        let template =
-            build_phase2_command_template("scb1_test", &sample_phase1_input("buy"), true, true);
-
-        assert_eq!(
-            template,
-            format!(
-                "{EXECUTABLE_NAME} broker trade buy --isin DE0007100000 --order-type stop-limit --amount 500 --venue SEIX --limit-price 48.50 --stop-price 47.00 --confirm scb1_test --acknowledge-appropriateness-warning --json"
-            )
-        );
-    }
-
-    #[test]
-    fn phase1_command_template_uses_buy_shares_when_present() {
-        let template = build_phase1_command_template(&sample_phase1_input_buy_shares(), true);
-
-        assert_eq!(
-            template,
-            format!(
-                "{EXECUTABLE_NAME} broker trade buy --isin DE0007100000 --order-type stop-limit --shares 9 --venue SEIX --limit-price 48.50 --stop-price 47.00 --json"
-            )
-        );
-    }
-
-    #[test]
     fn build_result_payload_preserves_buy_disclosures_and_preview_defaults() {
         let payload = build_result_payload(&sample_prepared_trade(TradeSide::Buy), None);
 
@@ -2241,8 +2110,16 @@ mod tests {
 
     #[test]
     fn build_result_payload_adds_sell_disclosures_and_preview_defaults() {
-        let payload = build_result_payload(&sample_prepared_trade(TradeSide::Sell), None);
+        let mut prepared = sample_prepared_trade(TradeSide::Sell);
+        let sellable = "1000.000000000000001";
+        prepared.tradability_gate.selected_venue_sellable =
+            Some(crate::broker::trade::SellQuantity::parse(sellable).unwrap());
+        let payload = build_result_payload(&prepared, None);
 
+        assert_eq!(
+            payload["tradability"]["selected_venue_sellable"].to_string(),
+            sellable
+        );
         assert_eq!(
             payload.pointer("/order_submission/submitted"),
             Some(&Value::Bool(false))

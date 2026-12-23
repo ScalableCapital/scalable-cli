@@ -1,5 +1,9 @@
 use super::*;
+use crate::broker::holdings::BROKER_HOLDINGS_QUERY;
+use crate::broker::quote::{BROKER_QUOTE_QUERY, broker_quote_variables};
+use crate::broker::search::BROKER_SEARCH_QUERY;
 use crate::broker::transactions::BROKER_TRANSACTIONS_QUERY;
+use crate::broker::watchlist::BROKER_WATCHLIST_QUERY;
 use graphql_parser::query::parse_query;
 use serde_json::json;
 
@@ -361,120 +365,6 @@ fn broker_holdings_query_requests_crypto_coin_and_etp_positions() {
 }
 
 #[test]
-fn broker_chart_variables_map_input() {
-    let vars = broker_chart_variables(" US0378331005 ", crate::cli::BrokerChartTimeframe::OneMonth)
-        .expect("vars");
-    assert_eq!(vars["isin"], "US0378331005");
-    assert_eq!(vars["timeFrames"], json!(["ONE_MONTH"]));
-    assert_eq!(vars["includeYearToDate"], true);
-}
-
-#[test]
-fn broker_chart_variables_reject_blank_isin() {
-    let err = broker_chart_variables("  ", crate::cli::BrokerChartTimeframe::OneMonth).unwrap_err();
-    assert!(err.to_string().contains("field 'isin'"));
-}
-
-#[test]
-fn broker_chart_variables_reject_invalid_isin_checksum() {
-    let err = broker_chart_variables("US0378331006", crate::cli::BrokerChartTimeframe::OneMonth)
-        .unwrap_err();
-    assert!(err.to_string().contains("field 'isin'"));
-    assert!(err.to_string().contains("valid ISIN"));
-}
-
-#[test]
-fn broker_chart_variables_reject_non_isin_shape() {
-    let err = broker_chart_variables("000000000000", crate::cli::BrokerChartTimeframe::OneMonth)
-        .unwrap_err();
-    assert!(err.to_string().contains("field 'isin'"));
-    assert!(err.to_string().contains("valid ISIN"));
-}
-
-#[test]
-fn broker_chart_variables_normalize_lowercase_isin() {
-    let vars = broker_chart_variables("us0378331005", crate::cli::BrokerChartTimeframe::OneMonth)
-        .expect("vars");
-    assert_eq!(vars["isin"], "US0378331005");
-}
-
-#[test]
-fn broker_quote_variables_reject_blank_isin() {
-    let err = broker_quote_variables(&broker_input(false), "  ").unwrap_err();
-    assert!(err.to_string().contains("field 'isin'"));
-}
-
-#[test]
-fn broker_quote_variables_reject_invalid_isin_checksum() {
-    let err = broker_quote_variables(&broker_input(false), "US0378331006").unwrap_err();
-    assert!(err.to_string().contains("field 'isin'"));
-    assert!(err.to_string().contains("valid ISIN"));
-}
-
-#[test]
-fn broker_quote_variables_reject_non_isin_shape() {
-    let err = broker_quote_variables(&broker_input(false), "000000000000").unwrap_err();
-    assert!(err.to_string().contains("field 'isin'"));
-    assert!(err.to_string().contains("valid ISIN"));
-}
-
-#[test]
-fn broker_quote_variables_normalize_lowercase_isin() {
-    let vars = broker_quote_variables(&broker_input(false), "us0378331005").expect("vars");
-    assert_eq!(vars["isin"], "US0378331005");
-}
-
-#[test]
-fn broker_quote_query_contains_app_parity_identity_and_tick_fields() {
-    for required in [
-        "security(isin: $isin)",
-        "id",
-        "bidPrice",
-        "askPrice",
-        "timestampUtc",
-        "performancesByTimeframe",
-        "simpleAbsoluteReturn",
-    ] {
-        assert!(
-            BROKER_QUOTE_QUERY.contains(required),
-            "quote query should contain {required}"
-        );
-    }
-    assert!(
-        !BROKER_QUOTE_QUERY.contains("\n          time\n"),
-        "quote query should not request deprecated QuoteTick.time"
-    );
-}
-
-#[test]
-fn broker_chart_query_contains_timeseries_fields_without_deprecated_timestamps() {
-    for required in [
-        "timeSeriesBySecurity(",
-        "timeFrames: $timeFrames",
-        "includeYearToDate: $includeYearToDate",
-        "timeFrame",
-        "source",
-        "closingReferencePoint",
-        "dataPoints",
-        "midPrice",
-        "timestampUtc",
-    ] {
-        assert!(
-            BROKER_CHART_QUERY.contains(required),
-            "chart query should contain {required}"
-        );
-    }
-    assert!(
-        !BROKER_CHART_QUERY.contains("\n        timestamp\n"),
-        "chart query should not request deprecated timestamp"
-    );
-    assert!(
-        !BROKER_CHART_QUERY.contains("epochSeconds"),
-        "chart query should not request deprecated epochSeconds"
-    );
-}
-
-#[test]
 fn broker_add_to_watchlist_variables_map_input() {
     let vars = broker_add_to_watchlist_variables("port-1", " US0378331005 ").expect("vars");
     assert_eq!(vars["portfolioId"], "port-1");
@@ -523,13 +413,6 @@ fn broker_remove_savings_plan_variables_reject_invalid_isin_checksum() {
 fn broker_remove_savings_plan_variables_normalize_lowercase_isin() {
     let vars = broker_remove_savings_plan_variables("port-1", "us0378331005").expect("vars");
     assert_eq!(vars["isin"], "US0378331005");
-}
-
-#[test]
-fn broker_savings_plans_variables_map_input() {
-    let vars = broker_savings_plans_variables(&broker_input(false)).expect("vars");
-    assert_eq!(vars["accountId"], "acc-1");
-    assert_eq!(vars["portfolioId"], "port-1");
 }
 
 #[test]
@@ -763,7 +646,7 @@ fn broker_query_documents_parse_as_graphql_documents() {
         BROKER_REMOVE_PRICE_ALERT_MUTATION,
         BROKER_REMOVE_CRYPTO_PRICE_ALERT_MUTATION,
         BROKER_LIMITS_QUERY,
-        BROKER_SAVINGS_PLANS_QUERY,
+        crate::broker::savings_plans::BROKER_SAVINGS_PLANS_QUERY,
         BROKER_SAVINGS_PLAN_CONFIG_QUERY,
         BROKER_SAVINGS_PLAN_EX_ANTE_COSTS_QUERY,
         BROKER_CREATE_OR_UPDATE_SAVINGS_PLAN_MUTATION,

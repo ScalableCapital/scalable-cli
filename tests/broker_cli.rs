@@ -120,12 +120,28 @@ fn write_test_broker_context(config_dir: &Path, account_id: &str, portfolio_id: 
     .expect("write broker context");
 }
 
-fn write_test_trade_attempt(config_dir: &Path) {
-    fs::write(config_dir.join("trade_attempt.json"), "{}").expect("write trade attempt");
-}
-
 fn write_test_trade_confirmation(config_dir: &Path) {
-    fs::write(config_dir.join("trade_confirmation.json"), "{}").expect("write trade confirmation");
+    // The ID is derived from this fixture's test-nonce and test-checksum.
+    fs::write(
+        config_dir.join("trade_confirmation_v2.json"),
+        json!({"pending": {
+            "confirmation_id": "scb1_6b864723fd325b1b1458b0966a", "intent_checksum": "test-checksum",
+            "nonce": "test-nonce", "created_at_epoch": 1, "expires_at_epoch": 901,
+            "submission": {"idempotency_key": "12345678-1234-4234-8234-123456789abc", "state": {"status": "ready"}},
+            "env": current_session_env(), "account_id": "p-1", "portfolio_id": "portfolio-1",
+            "side": "buy", "order_type": "market", "locale": "en_DE",
+            "requires_appropriateness_warning_acknowledgement": false,
+            "phase1_input": {"side": "buy", "isin": "DE0007100000", "order_type": "market"},
+            "fields": {
+                "isin": "DE0007100000", "currency": "EUR", "venue": "MUNC", "shares": "2",
+                "entry_total": "0", "ongoing_total": "0", "exit_total": "0", "five_years_total": "0"
+            },
+            "snapshot_payload": {
+                "env": current_session_env(), "account_id": "p-1", "portfolio_id": "portfolio-1",
+                "intent": {"side": "buy", "isin": "DE0007100000", "order_type": "market", "locale": "en_DE"}
+            }, "ex_ante_costs": {}
+        }}).to_string(),
+    ).expect("write trade confirmation");
 }
 
 fn temp_config_dir() -> (TempDir, String) {
@@ -309,6 +325,101 @@ fn broker_watchlist_add_json_returns_local_read_only_machine_error() {
 }
 
 #[test]
+fn capabilities_reports_broker_portfolio_allowlist_semantics() {
+    for (extra, expected) in [
+        ("", Value::Null),
+        ("[access_controls]", Value::Null),
+        (
+            "[access_controls]\nallowed_broker_portfolio_ids = []",
+            json!([]),
+        ),
+        (
+            "[access_controls]\nallowed_broker_portfolio_ids = [' p2 ', 'p1', 'p2']",
+            json!(["p1", "p2"]),
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        write_test_config_with_extra(tmp.path(), extra);
+        let envelope = capabilities_json(tmp.path().to_str().unwrap());
+        assert_eq!(
+            envelope["data"]["local_access_controls"],
+            json!({
+                "enabled": !expected.is_null(), "allowed_broker_portfolio_ids": expected,
+            })
+        );
+    }
+}
+
+#[test]
+fn context_allowlist_is_offline_and_consistent_in_human_and_json_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_config_with_extra(
+        tmp.path(),
+        "[access_controls]\nallowed_broker_portfolio_ids = ['permitted']",
+    );
+    // An expired session without a signing key proves context remains local.
+    write_test_session(tmp.path(), "expired-test-token");
+    let session_path = tmp.path().join("session.json");
+    let mut session: Value = serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+    session["session"]["expires_at"] = json!(1);
+    fs::write(&session_path, session.to_string()).unwrap();
+    write_test_broker_context(tmp.path(), "person-1", "denied-secret");
+    let path = tmp.path().join("broker_context.json");
+    let before = fs::read(&path).unwrap();
+    for json_mode in [false, true] {
+        for mut args in [
+            vec!["broker", "context", "show"],
+            vec![
+                "broker",
+                "context",
+                "select",
+                "--portfolio-id",
+                "denied-secret",
+            ],
+        ] {
+            if json_mode {
+                args.push("--json");
+            }
+            let assert = sc_command()
+                .env("SC_CONFIG_DIR", tmp.path())
+                .args(args)
+                .assert()
+                .code(10);
+            let output = assert.get_output();
+            if json_mode {
+                let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(value["error"]["code"], "broker_portfolio_not_allowed");
+                assert!(output.stderr.is_empty());
+            } else {
+                assert!(output.stdout.is_empty());
+                assert!(String::from_utf8_lossy(&output.stderr).contains("Local access controls"));
+            }
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("denied-secret"));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("denied-secret"));
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+    sc_command()
+        .env("SC_CONFIG_DIR", tmp.path())
+        .args([
+            "broker",
+            "context",
+            "select",
+            "--portfolio-id",
+            " permitted ",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("portfolio_id: permitted"));
+    sc_command()
+        .env("SC_CONFIG_DIR", tmp.path())
+        .args(["broker", "context", "show", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"portfolio_id\":\"permitted\""));
+}
+
+#[test]
 fn capabilities_json_reports_disabled_local_trade_controls_when_not_configured() {
     let (_tmp, config_dir) = temp_config_dir();
     let envelope = capabilities_json(&config_dir);
@@ -460,14 +571,11 @@ fn logout_human_removes_broker_context_with_active_session() {
     write_test_config(&config_dir);
     write_test_session(&config_dir, "test-access-token");
     write_test_broker_context(&config_dir, "p-1", "portfolio-1");
-    write_test_trade_attempt(&config_dir);
     write_test_trade_confirmation(&config_dir);
     let context_file = config_dir.join("broker_context.json");
-    let attempt_file = config_dir.join("trade_attempt.json");
-    let confirmation_file = config_dir.join("trade_confirmation.json");
+    let confirmation_file = config_dir.join("trade_confirmation_v2.json");
 
     assert!(context_file.exists());
-    assert!(attempt_file.exists());
     assert!(confirmation_file.exists());
 
     sc_command()
@@ -478,7 +586,6 @@ fn logout_human_removes_broker_context_with_active_session() {
         .stdout(predicate::str::contains("Logged out."));
 
     assert!(!context_file.exists());
-    assert!(!attempt_file.exists());
     assert!(!confirmation_file.exists());
 }
 
@@ -489,14 +596,11 @@ fn logout_json_removes_broker_context_with_active_session() {
     write_test_config(&config_dir);
     write_test_session(&config_dir, "test-access-token");
     write_test_broker_context(&config_dir, "p-1", "portfolio-1");
-    write_test_trade_attempt(&config_dir);
     write_test_trade_confirmation(&config_dir);
     let context_file = config_dir.join("broker_context.json");
-    let attempt_file = config_dir.join("trade_attempt.json");
-    let confirmation_file = config_dir.join("trade_confirmation.json");
+    let confirmation_file = config_dir.join("trade_confirmation_v2.json");
 
     assert!(context_file.exists());
-    assert!(attempt_file.exists());
     assert!(confirmation_file.exists());
 
     sc_command()
@@ -507,7 +611,6 @@ fn logout_json_removes_broker_context_with_active_session() {
         .stdout(predicate::str::contains("\"logged_out\":true"));
 
     assert!(!context_file.exists());
-    assert!(!attempt_file.exists());
     assert!(!confirmation_file.exists());
 }
 
@@ -517,14 +620,11 @@ fn logout_human_without_session_still_removes_broker_context() {
     let config_dir = tmp.path().to_path_buf();
     write_test_config(&config_dir);
     write_test_broker_context(&config_dir, "p-1", "portfolio-1");
-    write_test_trade_attempt(&config_dir);
     write_test_trade_confirmation(&config_dir);
     let context_file = config_dir.join("broker_context.json");
-    let attempt_file = config_dir.join("trade_attempt.json");
-    let confirmation_file = config_dir.join("trade_confirmation.json");
+    let confirmation_file = config_dir.join("trade_confirmation_v2.json");
 
     assert!(context_file.exists());
-    assert!(attempt_file.exists());
     assert!(confirmation_file.exists());
 
     sc_command()
@@ -535,7 +635,6 @@ fn logout_human_without_session_still_removes_broker_context() {
         .stdout(predicate::str::contains("No active session."));
 
     assert!(!context_file.exists());
-    assert!(!attempt_file.exists());
     assert!(!confirmation_file.exists());
 }
 
@@ -545,14 +644,11 @@ fn logout_json_without_session_still_removes_broker_context() {
     let config_dir = tmp.path().to_path_buf();
     write_test_config(&config_dir);
     write_test_broker_context(&config_dir, "p-1", "portfolio-1");
-    write_test_trade_attempt(&config_dir);
     write_test_trade_confirmation(&config_dir);
     let context_file = config_dir.join("broker_context.json");
-    let attempt_file = config_dir.join("trade_attempt.json");
-    let confirmation_file = config_dir.join("trade_confirmation.json");
+    let confirmation_file = config_dir.join("trade_confirmation_v2.json");
 
     assert!(context_file.exists());
-    assert!(attempt_file.exists());
     assert!(confirmation_file.exists());
 
     sc_command()
@@ -563,7 +659,6 @@ fn logout_json_without_session_still_removes_broker_context() {
         .stdout(predicate::str::contains("\"logged_out\":false"));
 
     assert!(!context_file.exists());
-    assert!(!attempt_file.exists());
     assert!(!confirmation_file.exists());
 }
 
@@ -1756,7 +1851,7 @@ fn broker_trade_buy_json_requires_amount_or_shares_before_session_lookup() {
 }
 
 #[test]
-fn broker_trade_buy_json_rejects_fractional_shares_before_session_lookup() {
+fn broker_trade_buy_json_rejects_excess_fractional_precision_before_session_lookup() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let config_dir = tmp.path().to_string_lossy().to_string();
     write_test_config(tmp.path());
@@ -1770,14 +1865,16 @@ fn broker_trade_buy_json_rejects_fractional_shares_before_session_lookup() {
             "--isin",
             "US0378331005",
             "--shares",
-            "1.5",
+            "0.0000001",
             "--json",
         ])
         .assert()
         .failure()
         .stdout(predicate::str::contains("\"command\":\"broker.trade.buy\""))
         .stdout(predicate::str::contains("\"code\":\"trade_input_invalid\""))
-        .stdout(predicate::str::contains("positive whole number"));
+        .stdout(predicate::str::contains(
+            "fractional shares accept at most 6 decimal places",
+        ));
 }
 
 #[test]
@@ -1956,4 +2053,69 @@ fn performance_matrix_checks_isin_before_authentication() {
     let envelope: Value = serde_json::from_slice(&assert.get_output().stdout).unwrap();
     assert_eq!(envelope["command"], "broker.performance-matrix");
     assert_eq!(envelope["error"]["code"], "broker_input_invalid");
+}
+
+#[test]
+fn broker_price_alerts_update_json_without_session_returns_no_session_code() {
+    for parent_json in [false, true] {
+        let mut args = vec!["broker", "price-alerts"];
+        if parent_json {
+            args.push("--json");
+        }
+        args.extend(["update", "--alert-id", "alert-1", "--price", "123.45"]);
+        if !parent_json {
+            args.push("--json");
+        }
+        assert_json_no_session(&args, "broker.price-alerts.update");
+    }
+}
+
+#[test]
+fn broker_price_alerts_update_missing_fields_return_json_parse_error() {
+    for fields in [
+        vec![],
+        vec!["--alert-id", "alert-1"],
+        vec!["--price", "123.45"],
+    ] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut args = vec!["broker", "price-alerts", "--json", "update"];
+        args.extend(fields);
+        sc_command()
+            .env("SC_CONFIG_DIR", tmp.path())
+            .args(args)
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains(
+                "\"command\":\"broker.price-alerts.update\"",
+            ))
+            .stdout(predicate::str::contains("\"code\":\"invalid_input\""))
+            .stderr(predicate::str::is_empty());
+    }
+}
+
+#[test]
+fn broker_price_alerts_update_list_flag_returns_json_input_error() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    sc_command()
+        .env("SC_CONFIG_DIR", tmp.path())
+        .args([
+            "broker",
+            "price-alerts",
+            "--json",
+            "--active-only",
+            "update",
+            "--alert-id",
+            "alert-1",
+            "--price",
+            "123.45",
+        ])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains(
+            "\"command\":\"broker.price-alerts.update\"",
+        ))
+        .stdout(predicate::str::contains(
+            "\"code\":\"broker_input_invalid\"",
+        ))
+        .stderr(predicate::str::is_empty());
 }

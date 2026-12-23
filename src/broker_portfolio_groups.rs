@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use crate::active_session::load_active_session;
 use crate::active_session::resolve_active_env;
+use crate::broker::portfolios::{ResolvedBrokerIds, resolve_broker_ids};
 use crate::broker_portfolio_groups_projections::project_broker_portfolio_groups_response;
 use crate::broker_portfolio_groups_queries::{
     BROKER_ASSIGN_PORTFOLIO_GROUP_ITEMS_MUTATION, BROKER_CREATE_PORTFOLIO_GROUP_MUTATION,
@@ -16,8 +17,7 @@ use crate::broker_portfolio_groups_queries::{
 };
 use crate::broker_queries::normalize_broker_isin;
 use crate::broker_shared::{
-    BROKER_PORTFOLIO_GROUP_NOT_FOUND_ERROR_PREFIX, ResolvedBrokerIds, broker_result_envelope,
-    resolve_broker_ids, validated_broker_input,
+    BROKER_PORTFOLIO_GROUP_NOT_FOUND_ERROR_PREFIX, broker_result_envelope, validated_broker_input,
 };
 use crate::config::{AppConfig, EnvConfig, TargetEnv};
 use crate::graphql::{GraphqlAccessContext, enforce_graphql_access_policy, execute_graphql};
@@ -340,7 +340,7 @@ fn load_portfolio_groups_context(
         &env_cfg,
         &mut session,
         loaded.access_context,
-        &dpop_options,
+        config,
         portfolio_id,
     )?;
     Ok(PortfolioGroupsContext {
@@ -706,6 +706,7 @@ mod tests {
                 pkcs11: None,
             },
             trade_controls: None,
+            access_controls: None,
         }
     }
 

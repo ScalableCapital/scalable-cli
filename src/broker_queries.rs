@@ -1,14 +1,13 @@
 use anyhow::{Result, anyhow};
-use chrono::NaiveDate;
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 
 use crate::cli::{
-    BrokerChartTimeframe, BrokerDerivativeIssuer, BrokerDerivativeKnockoutSubcategory,
-    BrokerDerivativeSortField, BrokerDerivativeSortOrder, BrokerDerivativeStrategy,
-    BrokerDerivativeType,
+    BrokerDerivativeIssuer, BrokerDerivativeKnockoutSubcategory, BrokerDerivativeSortField,
+    BrokerDerivativeSortOrder, BrokerDerivativeStrategy, BrokerDerivativeType,
 };
 
+use crate::broker::derivatives::{NormalizedDateRange, normalize_date_range};
 use crate::quote_source::QuoteSource;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,12 +39,6 @@ pub(crate) struct NormalizedDecimalRange {
 pub(crate) struct NormalizedSignedDecimalRange {
     pub(crate) min: Option<String>,
     pub(crate) max: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NormalizedDateRange {
-    pub(crate) start_date: Option<String>,
-    pub(crate) end_date: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,105 +75,12 @@ query BrokerOverview(
 }
 "#;
 
-pub const BROKER_HOLDINGS_QUERY: &str = r#"
-query BrokerHoldings(
-  $accountId: ID!
-  $portfolioId: ID!
-  $includeYearToDate: Boolean!
-  $quoteSource: MarketDataSource!
-) {
-  account(id: $accountId) {
-    brokerPortfolio(id: $portfolioId) {
-      inventory {
-        items {
-          isin
-          name
-          type
-          inventory {
-            position {
-              filled
-              pending
-              blocked
-              fifoPrice
-            }
-          }
-          portfolioIsinPerformance {
-            valuation
-            currency
-          }
-          quoteTick(source: $quoteSource, includeYearToDate: $includeYearToDate) {
-            venue
-            midPrice
-            currency
-            timestampUtc {
-              time
-            }
-            isOutdated
-          }
-        }
-      }
-      crypto {
-        coins {
-          ticker
-          name
-          position {
-            filled
-            sellable
-            pending
-          }
-          inventory {
-            isin
-            etpSecurity {
-              name
-              inventory {
-                position {
-                  blocked
-                  filled
-                  pending
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}
-"#;
-
 pub const BROKER_ORDER_VENUES_QUERY: &str = r#"
 query BrokerOrderVenues($portfolioId: ID!) {
   venues(portfolioId: $portfolioId) {
     venues {
       mic
       emic
-    }
-  }
-}
-"#;
-
-pub const BROKER_CHART_QUERY: &str = r#"
-query BrokerChart($isin: String!, $timeFrames: [TimeFrame!]!, $includeYearToDate: Boolean!) {
-  timeSeriesBySecurity(
-    isin: $isin
-    timeFrames: $timeFrames
-    includeYearToDate: $includeYearToDate
-  ) {
-    isin
-    timeFrame
-    currency
-    source
-    closingReferencePoint {
-      midPrice
-      timestampUtc {
-        time
-      }
-    }
-    dataPoints {
-      midPrice
-      timestampUtc {
-        time
-      }
     }
   }
 }
@@ -383,36 +283,6 @@ query BrokerTransactionDetails($accountId: ID!, $portfolioId: ID!, $transactionI
 }
 "#;
 
-pub const BROKER_WATCHLIST_QUERY: &str = r#"
-query BrokerWatchlist(
-  $accountId: ID!
-  $portfolioId: ID!
-  $includeYearToDate: Boolean!
-  $quoteSource: MarketDataSource!
-) {
-  account(id: $accountId) {
-    brokerPortfolio(id: $portfolioId) {
-      watchlist {
-        items {
-          isin
-          name
-          type
-          quoteTick(source: $quoteSource, includeYearToDate: $includeYearToDate) {
-            venue
-            midPrice
-            currency
-            timestampUtc {
-              time
-            }
-            isOutdated
-          }
-        }
-      }
-    }
-  }
-}
-"#;
-
 pub const BROKER_ADD_TO_WATCHLIST_MUTATION: &str = r#"
 mutation BrokerAddToWatchlist($portfolioId: ID!, $isin: ID!, $input: UpdateWatchlistInput!) {
   addToWatchlist(portfolioId: $portfolioId, input: $input) {
@@ -439,37 +309,6 @@ pub const BROKER_REMOVE_SAVINGS_PLAN_MUTATION: &str = r#"
 mutation BrokerRemoveSavingsPlan($portfolioId: ID!, $isin: ID!) {
   removeSavingsPlan(portfolioId: $portfolioId, input: { isin: $isin }) {
     id
-  }
-}
-"#;
-
-pub const BROKER_SEARCH_QUERY: &str = r#"
-query BrokerSecuritySearch(
-  $accountId: ID!
-  $portfolioId: ID!
-  $searchTerm: String!
-  $includeYearToDate: Boolean!
-  $quoteSource: MarketDataSource!
-) {
-  account(id: $accountId) {
-    brokerPortfolio(id: $portfolioId) {
-      simpleSecuritySearch(searchTerm: $searchTerm) {
-        items {
-          isin
-          name
-          type
-          quoteTick(source: $quoteSource, includeYearToDate: $includeYearToDate) {
-            venue
-            midPrice
-            currency
-            timestampUtc {
-              time
-            }
-            isOutdated
-          }
-        }
-      }
-    }
   }
 }
 "#;
@@ -571,48 +410,6 @@ query BrokerDerivativesSearch(
 }
 "#;
 
-pub const BROKER_QUOTE_QUERY: &str = r#"
-query BrokerQuote(
-  $accountId: ID!
-  $portfolioId: ID!
-  $isin: ID!
-  $includeYearToDate: Boolean!
-  $quoteSource: MarketDataSource!
-) {
-  account(id: $accountId) {
-    brokerPortfolio(id: $portfolioId) {
-      security(isin: $isin) {
-        id
-        isin
-        name
-        type
-        quoteTick(source: $quoteSource, includeYearToDate: $includeYearToDate) {
-          venue
-          id
-          isin
-          midPrice
-          currency
-          bidPrice
-          askPrice
-          isOutdated
-          timestampUtc {
-            time
-          }
-          performanceDate {
-            date
-          }
-          performancesByTimeframe {
-            timeframe
-            performance
-            simpleAbsoluteReturn
-          }
-        }
-      }
-    }
-  }
-}
-"#;
-
 pub const BROKER_SECURITY_NEWS_QUERY: &str = r#"
 query BrokerSecurityNews($isin: ID!, $locale: String!) {
   securityNews(isin: $isin, locale: $locale) {
@@ -667,7 +464,7 @@ query BrokerCryptoPriceAlerts($accountId: ID!, $portfolioId: ID!) {
   account(id: $accountId) {
     brokerPortfolio(id: $portfolioId) {
       crypto {
-        priceAlerts {
+        priceAlerts(activeOnly: false) {
           itemsPerInstrument {
             canAddNew
             items {
@@ -801,44 +598,6 @@ query BrokerLimits($accountId: ID!, $portfolioId: ID!) {
           sellTradesAmount
           withdrawalDirectDebit
           cashAvailableForWithdrawal
-        }
-      }
-    }
-  }
-}
-"#;
-
-pub const BROKER_SAVINGS_PLANS_QUERY: &str = r#"
-query BrokerSavingsPlans($accountId: ID!, $portfolioId: ID!) {
-  account(id: $accountId) {
-    brokerPortfolio(id: $portfolioId) {
-      totalSavingsPlanAmount
-      inventory {
-        items {
-          isin
-          name
-          type
-          inventory {
-            savingsPlan {
-              isin
-              amount
-              frequency
-              dayOfTheMonth
-              dynamizationRate
-              paymentMethod
-              nextExecutionDate {
-                date
-                epochDay
-              }
-            }
-          }
-        }
-      }
-      crypto {
-        coins {
-          ticker
-          name
-          savingsPlanAmount
         }
       }
     }
@@ -990,6 +749,10 @@ impl BrokerInput {
         self
     }
 
+    pub(crate) fn include_year_to_date(&self) -> bool {
+        self.include_year_to_date
+    }
+
     pub(crate) fn quote_source(&self) -> QuoteSource {
         self.quote_source
     }
@@ -1010,7 +773,7 @@ pub(crate) fn timestamp_value_or_null(raw: Option<&Value>) -> Value {
     }
 }
 
-fn normalize_positive_decimal(raw: &str) -> Result<String> {
+pub(crate) fn normalize_positive_decimal(raw: &str) -> Result<String> {
     normalize_positive_decimal_with_field(raw, "price")
 }
 
@@ -1082,16 +845,6 @@ pub fn broker_order_venues_variables(portfolio_id: &str) -> Result<Value> {
     }
 
     Ok(json!({ "portfolioId": portfolio_id }))
-}
-
-pub fn broker_chart_variables(isin: &str, timeframe: BrokerChartTimeframe) -> Result<Value> {
-    let isin = normalize_broker_isin(isin, "isin")?;
-
-    Ok(json!({
-        "isin": isin,
-        "timeFrames": [timeframe.as_graphql()],
-        "includeYearToDate": true,
-    }))
 }
 
 pub(crate) enum BrokerChartTarget {
@@ -1491,17 +1244,6 @@ pub fn broker_derivatives_search_variables(
     }))
 }
 
-pub fn broker_quote_variables(input: &BrokerInput, isin: &str) -> Result<Value> {
-    let isin = normalize_broker_isin(isin, "isin")?;
-
-    let mut vars = broker_holdings_variables(input)?
-        .as_object()
-        .cloned()
-        .ok_or_else(|| anyhow!("Broker input invalid: variables must be an object"))?;
-    vars.insert("isin".to_string(), Value::String(isin));
-    Ok(Value::Object(vars))
-}
-
 pub fn broker_price_alerts_variables(input: &BrokerInput, active_only: bool) -> Result<Value> {
     Ok(json!({
         "accountId": input.account_id,
@@ -1518,13 +1260,6 @@ pub fn broker_crypto_price_alerts_variables(input: &BrokerInput) -> Result<Value
 }
 
 pub fn broker_limits_variables(input: &BrokerInput) -> Result<Value> {
-    Ok(json!({
-        "accountId": input.account_id,
-        "portfolioId": input.portfolio_id,
-    }))
-}
-
-pub fn broker_savings_plans_variables(input: &BrokerInput) -> Result<Value> {
     Ok(json!({
         "accountId": input.account_id,
         "portfolioId": input.portfolio_id,
@@ -1936,43 +1671,6 @@ fn normalize_signed_decimal_range(
     }
 }
 
-fn normalize_date_range(
-    start_date: Option<&str>,
-    end_date: Option<&str>,
-    start_field: &str,
-    end_field: &str,
-) -> Result<Option<NormalizedDateRange>> {
-    let start_date = start_date
-        .map(|value| normalize_local_date(value, start_field))
-        .transpose()?;
-    let end_date = end_date
-        .map(|value| normalize_local_date(value, end_field))
-        .transpose()?;
-
-    if let (Some(start_date), Some(end_date)) = (start_date.as_deref(), end_date.as_deref()) {
-        let start = NaiveDate::parse_from_str(start_date, "%Y-%m-%d").map_err(|_| {
-            anyhow!("Broker input invalid: field '{start_field}' must use YYYY-MM-DD format")
-        })?;
-        let end = NaiveDate::parse_from_str(end_date, "%Y-%m-%d").map_err(|_| {
-            anyhow!("Broker input invalid: field '{end_field}' must use YYYY-MM-DD format")
-        })?;
-        if start > end {
-            return Err(anyhow!(
-                "Broker input invalid: fields '{start_field}' and '{end_field}' must define a valid range"
-            ));
-        }
-    }
-
-    if start_date.is_none() && end_date.is_none() {
-        Ok(None)
-    } else {
-        Ok(Some(NormalizedDateRange {
-            start_date,
-            end_date,
-        }))
-    }
-}
-
 fn normalize_derivative_sort(
     field: Option<BrokerDerivativeSortField>,
     order: Option<BrokerDerivativeSortOrder>,
@@ -2079,18 +1777,6 @@ fn validate_decimal_range_order(
         ));
     }
     Ok(())
-}
-
-fn normalize_local_date(raw: &str, field: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(anyhow!(
-            "Broker input invalid: field '{field}' must use YYYY-MM-DD format"
-        ));
-    }
-    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
-        .map_err(|_| anyhow!("Broker input invalid: field '{field}' must use YYYY-MM-DD format"))?;
-    Ok(trimmed.to_string())
 }
 
 fn parse_decimal_components(

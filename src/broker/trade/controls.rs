@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
+use super::ValidationFailure;
 use crate::config::{AppConfig, TradeControlsConfig};
+use crate::decimal::normalize_decimal_str;
 
 pub(crate) const LOCAL_TRADE_CONTROL_ISIN_NOT_ALLOWED_PREFIX: &str =
     "LOCAL_TRADE_CONTROL:isin_not_allowed:";
@@ -74,17 +76,23 @@ impl TradeControlsPolicy {
 
         let normalized = canonicalize_isin(isin);
         if self.denied_isins.contains(&normalized) {
-            bail!(
-                "{LOCAL_TRADE_CONTROL_ISIN_DENIED_PREFIX} local trade controls deny ISIN '{normalized}' via denied_isins"
-            );
+            bail!(ValidationFailure::new(
+                format!(
+                    "{LOCAL_TRADE_CONTROL_ISIN_DENIED_PREFIX} local trade controls deny ISIN '{normalized}' via denied_isins"
+                ),
+                "Local trade controls deny this ISIN via denied_isins",
+            ));
         }
 
         if let Some(allowed) = &self.allowed_isins
             && !allowed.contains(&normalized)
         {
-            bail!(
-                "{LOCAL_TRADE_CONTROL_ISIN_NOT_ALLOWED_PREFIX} local trade controls require ISIN '{normalized}' to be present in allowed_isins"
-            );
+            bail!(ValidationFailure::new(
+                format!(
+                    "{LOCAL_TRADE_CONTROL_ISIN_NOT_ALLOWED_PREFIX} local trade controls require ISIN '{normalized}' to be present in allowed_isins"
+                ),
+                "Local trade controls require this ISIN in allowed_isins",
+            ));
         }
 
         Ok(())
@@ -94,19 +102,30 @@ impl TradeControlsPolicy {
         if !estimated_order_volume.is_finite() || estimated_order_volume < 0.0 {
             bail!("Trade input invalid: estimated order notional must be finite and non-negative");
         }
+        // Legacy whole-share/amount flows retain their prepared 4dp estimate.
+        let actual =
+            canonical_decimal_from_f64(estimated_order_volume, ESTIMATED_ORDER_VOLUME_SCALE);
+        self.check_order_volume_str(&actual)
+    }
+
+    pub(crate) fn check_exact_order_volume(
+        &self,
+        value: crate::broker::trade::numeric::TradeDecimal,
+    ) -> Result<()> {
+        self.check_order_volume_str(&value.to_string())
+    }
+
+    fn check_order_volume_str(&self, actual: &str) -> Result<()> {
         let Some(configured) = self.max_order_notional_str.as_deref() else {
             return Ok(());
         };
-
-        // `prepare_trade(...)` already rounds `estimated_order_volume` to the 4dp ex-ante
-        // contract before policy enforcement, so this check intentionally compares against the
-        // prepared value rather than any higher-precision pre-rounded intermediate.
-        let actual =
-            canonical_decimal_from_f64(estimated_order_volume, ESTIMATED_ORDER_VOLUME_SCALE);
-        if compare_positive_decimal_strs(&actual, configured) == Ordering::Greater {
-            bail!(
-                "{LOCAL_TRADE_CONTROL_ORDER_NOTIONAL_EXCEEDED_PREFIX} local trade controls block estimated order notional '{actual}' because it exceeds max_order_notional '{configured}'"
-            );
+        if compare_positive_decimal_strs(actual, configured) == Ordering::Greater {
+            bail!(ValidationFailure::new(
+                format!(
+                    "{LOCAL_TRADE_CONTROL_ORDER_NOTIONAL_EXCEEDED_PREFIX} local trade controls block estimated order notional '{actual}' because it exceeds max_order_notional '{configured}'"
+                ),
+                "Estimated order notional exceeds max_order_notional",
+            ));
         }
 
         Ok(())
@@ -181,58 +200,6 @@ fn compare_fractional_parts(left: &str, right: &str) -> Ordering {
     Ordering::Equal
 }
 
-fn normalize_decimal_str(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "0".to_string();
-    }
-
-    let mut chars = trimmed.chars();
-    let negative = matches!(chars.next(), Some('-'));
-    let unsigned = if negative || trimmed.starts_with('+') {
-        &trimmed[1..]
-    } else {
-        trimmed
-    };
-
-    if unsigned.is_empty() {
-        return "0".to_string();
-    }
-
-    let parts = unsigned.split('.').collect::<Vec<_>>();
-    if parts.len() > 2
-        || !parts
-            .iter()
-            .all(|segment| segment.chars().all(|ch| ch.is_ascii_digit()))
-    {
-        return trimmed.to_string();
-    }
-
-    let integer_raw = parts[0].trim_start_matches('0');
-    let integer = if integer_raw.is_empty() {
-        "0"
-    } else {
-        integer_raw
-    };
-    let fraction = if parts.len() == 2 {
-        parts[1].trim_end_matches('0')
-    } else {
-        ""
-    };
-
-    let mut normalized = if fraction.is_empty() {
-        integer.to_string()
-    } else {
-        format!("{integer}.{fraction}")
-    };
-
-    if negative && normalized != "0" {
-        normalized = format!("-{normalized}");
-    }
-
-    normalized
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +213,7 @@ mod tests {
                 ..RuntimeAuthConfig::default()
             },
             trade_controls: controls,
+            access_controls: None,
         }
     }
 
@@ -411,6 +379,37 @@ mod tests {
             err.to_string()
                 .contains(LOCAL_TRADE_CONTROL_ORDER_NOTIONAL_EXCEEDED_PREFIX)
         );
+    }
+
+    #[test]
+    fn fractional_notional_control_preserves_sub_four_decimal_boundaries() {
+        for (cap, equal, above) in [
+            ("1", "1", "1.00001"),
+            ("1000", "1000", "1000.000001"),
+            ("0.000000001", "0.000000001", "0.000000002"),
+        ] {
+            let policy = TradeControlsPolicy::from_app_config(&sample_config_with_controls(Some(
+                TradeControlsConfig {
+                    allowed_isins: None,
+                    denied_isins: None,
+                    max_order_notional: Some(cap.to_string()),
+                },
+            )));
+            policy
+                .check_exact_order_volume(
+                    crate::broker::trade::numeric::TradeDecimal::parse(equal).unwrap(),
+                )
+                .expect("exact cap equality should pass");
+            let err = policy
+                .check_exact_order_volume(
+                    crate::broker::trade::numeric::TradeDecimal::parse(above).unwrap(),
+                )
+                .expect_err("fractional excess must not round down to the cap");
+            assert!(
+                err.to_string()
+                    .contains(LOCAL_TRADE_CONTROL_ORDER_NOTIONAL_EXCEEDED_PREFIX)
+            );
+        }
     }
 
     #[test]

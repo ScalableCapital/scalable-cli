@@ -1,10 +1,15 @@
 //! Trade state coordination, exact sell sizing, and fractional-sale validation.
 
-pub(crate) mod attempt;
+pub(crate) mod args;
+pub(crate) mod commands;
 pub(crate) mod confirmation;
 pub(crate) mod controls;
+mod exact_decimal;
+pub(crate) mod numeric;
 mod quantity;
+pub(crate) mod selection;
 pub(crate) mod state;
+pub(crate) mod submission;
 pub use quantity::SellQuantity;
 
 use std::collections::BTreeMap;
@@ -17,6 +22,31 @@ use serde_json::{
 };
 
 use crate::diagnostic::Diagnostic;
+
+/// Keep normal validation text while exposing a locally authored recovery reason.
+/// The reason must contain no replay advice or free-form backend messages.
+#[derive(Debug)]
+pub(crate) struct ValidationFailure {
+    message: String,
+    pub(crate) recovery_reason: String,
+}
+
+impl ValidationFailure {
+    pub(crate) fn new(message: impl Into<String>, recovery_reason: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            recovery_reason: recovery_reason.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ValidationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ValidationFailure {}
 
 fn raw_field<'a>(raw: &'a RawValue, field: &str) -> Result<&'a RawValue> {
     let fields: BTreeMap<String, &'a RawValue> = serde_json::from_str(raw.get())?;

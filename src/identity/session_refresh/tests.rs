@@ -82,6 +82,7 @@ fn sample_config() -> AppConfig {
             pkcs11: None,
         },
         trade_controls: None,
+        access_controls: None,
     }
 }
 
@@ -3100,7 +3101,7 @@ fn execute_with_refresh_retry_refreshes_expired_or_recovery_replacements() {
 #[test]
 fn price_alert_lookup_401_refresh_preserves_read_only_mode_for_both_instrument_types() {
     let _lock = crate::lock_test_env();
-    for crypto in [false, true] {
+    for (crypto, update) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut server = Server::new();
         let env_cfg = sample_env(&server);
         let fixture = RefreshTestEnvironment::new(&env_cfg);
@@ -3139,7 +3140,7 @@ fn price_alert_lookup_401_refresh_preserves_read_only_mode_for_both_instrument_t
             .with_header("content-type", "application/json")
             .with_body(json!({"access_token": next_token, "refresh_token": "refresh-next", "expires_in": 3600}).to_string())
             .expect(1).create();
-        // Crypto removal first inspects the securities list without finding the alert.
+        // Crypto lookup first inspects the securities list without finding the alert.
         let security_lookup = server.mock("POST", "/")
             .match_header("authorization", format!("DPoP {stale_token}").as_str())
             .match_body(Matcher::PartialJson(json!({"operation_name": "BrokerPriceAlerts"})))
@@ -3191,16 +3192,36 @@ fn price_alert_lookup_401_refresh_preserves_read_only_mode_for_both_instrument_t
             ))
             .expect(0)
             .create();
-        let error = crate::broker_commands::execute_broker_price_alert_remove(
-            crate::cli::BrokerPriceAlertRemoveArgs {
-                portfolio_id: Some("portfolio-1".into()),
-                alert_id: "alert-1".into(),
-                json: false,
-            },
-            &fixture.config,
-            &mut sessions,
-        )
-        .expect_err("read-only session must block deletion after lookup refresh");
+        let no_update = server
+            .mock("POST", "/")
+            .match_body(Matcher::Regex(
+                "mutation BrokerUpdate(Crypto)?PriceAlert".into(),
+            ))
+            .expect(0)
+            .create();
+        let result = if update {
+            crate::broker::price_alerts::execute_broker_price_alert_update(
+                crate::cli::BrokerPriceAlertUpdateArgs {
+                    portfolio_id: Some("portfolio-1".into()),
+                    alert_id: "alert-1".into(),
+                    price: "123.45".into(),
+                    json: false,
+                },
+                &fixture.config,
+                &mut sessions,
+            )
+        } else {
+            crate::broker::price_alerts::execute_broker_price_alert_remove(
+                crate::cli::BrokerPriceAlertRemoveArgs {
+                    portfolio_id: Some("portfolio-1".into()),
+                    alert_id: "alert-1".into(),
+                    json: false,
+                },
+                &fixture.config,
+                &mut sessions,
+            )
+        };
+        let error = result.expect_err("read-only session must block mutation after lookup refresh");
         assert!(
             error
                 .to_string()
@@ -3211,6 +3232,7 @@ fn price_alert_lookup_401_refresh_preserves_read_only_mode_for_both_instrument_t
         assert_eq!(saved.session.access_token, next_token);
         assert_eq!(saved.session.refresh_token.as_deref(), Some("refresh-next"));
         for mock in [
+            no_update,
             security_lookup,
             unauthorized,
             refresh,

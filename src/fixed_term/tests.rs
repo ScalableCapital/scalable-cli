@@ -479,6 +479,7 @@ fn fixed_term_authenticated_dispatch_uses_scoped_queries_and_existing_error_hand
             pkcs11: None,
         },
         trade_controls: None,
+        access_controls: None,
     };
     let key = crate::platform::dpop::DpopKeyMaterial::load_or_create_for_options(
         &crate::channel::current_dpop_runtime_options(&config),
@@ -612,4 +613,24 @@ fn fixed_term_authenticated_dispatch_uses_scoped_queries_and_existing_error_hand
     let command = Cli::parse_from(["sc", "fixed-term", "list", "--json"]).command;
     assert!(crate::run_machine_command(command, &config, &mut sessions).is_err());
     request.assert();
+}
+
+#[test]
+fn fixed_term_timestamps_validate_without_rewriting_offsets_or_precision() {
+    for raw in [
+        "2024-02-29t12:34:56.123456789123z",
+        "2024-02-29 12:34:56−03:30",
+        "2016-12-31T23:59:60.25Z",
+    ] {
+        assert_eq!(super::timestamp(&json!(raw)).unwrap(), raw);
+    }
+    for raw in [
+        "2024-02-29X12:34:56Z",
+        "2023-02-29T00:00:00Z",
+        "2024-01-01T00:00:00",
+        "2024-01-01T00:00:00Z ",
+    ] {
+        let error = super::timestamp(&json!(raw)).unwrap_err();
+        assert_eq!(classify_error(&error).code, "fixed_term_response_invalid");
+    }
 }

@@ -10,7 +10,8 @@ use serde::Deserialize;
 use crate::platform::EXECUTABLE_NAME;
 use crate::platform::dpop::DpopKeyMaterial;
 use crate::transport_security::{
-    CLI_USER_AGENT, RUNTIME_HTTP_TIMEOUT, configure_client_builder, validate_https_url,
+    CLI_USER_AGENT, RUNTIME_HTTP_TIMEOUT, configure_client_builder, reject_redirect,
+    validate_https_url,
 };
 
 pub(crate) const REFRESH_RELOGIN_REQUIRED_PREFIX: &str = "REFRESH_RELOGIN_REQUIRED:";
@@ -101,8 +102,8 @@ fn send_oauth_form_with_attempt_stage(
         request = request.header("DPoP", proof);
 
         let response = request.send().map_err(|error| {
-            // Only the dedicated refresh client disables redirects and automatic
-            // replays. After any response, conservatively retain ambiguity.
+            // Only the dedicated refresh client disables automatic replays.
+            // After any response, conservatively retain ambiguity.
             let connection_failed =
                 classify_connection_failure && attempt == 0 && error.is_connect();
             let error = anyhow::Error::new(error).context(format!("Failed performing {action}"));
@@ -112,6 +113,8 @@ fn send_oauth_form_with_attempt_stage(
                 RefreshExchangeError::request_sent(error)
             }
         })?;
+
+        reject_redirect(response.status(), action).map_err(RefreshExchangeError::request_sent)?;
 
         if response.status().is_success() {
             return Ok(response);
@@ -509,6 +512,8 @@ mod tests {
                 .mock("POST", "/oauth/token")
                 .with_status(status)
                 .with_header("location", &format!("{}/redirected-token", target.url()))
+                .with_header("DPoP-Nonce", "synthetic-nonce")
+                .with_body(r#"{"error":"use_dpop_nonce"}"#)
                 .expect(1)
                 .create();
             let key = DpopKeyMaterial::from_private_scalar_bytes([3_u8; 32]).expect("key");

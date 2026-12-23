@@ -5,11 +5,11 @@ use serde_json::Value;
 use std::borrow::Cow;
 
 use crate::auth::{REFRESH_RELOGIN_REQUIRED_PREFIX, REFRESH_RETRYABLE_PREFIX};
+use crate::broker::chart::BROKER_CHART_DATA_UNAVAILABLE_PREFIX;
 use crate::broker::trade::controls::{
     LOCAL_TRADE_CONTROL_ISIN_DENIED_PREFIX, LOCAL_TRADE_CONTROL_ISIN_NOT_ALLOWED_PREFIX,
     LOCAL_TRADE_CONTROL_ORDER_NOTIONAL_EXCEEDED_PREFIX,
 };
-use crate::broker_projections::BROKER_CHART_DATA_UNAVAILABLE_PREFIX;
 use crate::broker_shared::{
     BROKER_PORTFOLIO_GROUP_ALREADY_EXISTS_ERROR_PREFIX,
     BROKER_PORTFOLIO_GROUP_CANNOT_BE_REMOVED_ERROR_PREFIX,
@@ -69,16 +69,26 @@ pub fn print_success(command: &str, data: Value) {
 
 pub fn print_error(command: &str, err: &Error) -> i32 {
     let classified = classify_error(err);
-    print_classified_error(command, &user_error_message(err), &classified)
+    print_classified_error(
+        command,
+        &user_error_message(err),
+        &classified,
+        recovery_diagnostic(err),
+    )
 }
 
 pub fn print_clap_error(command: &str, err: &ClapError) -> i32 {
     let classified = classify_clap_error(err);
-    print_classified_error(command, &err.to_string(), &classified)
+    print_classified_error(command, &err.to_string(), &classified, None)
 }
 
-fn print_classified_error(command: &str, message: &str, classified: &ClassifiedError) -> i32 {
-    let envelope = classified_error_envelope(command, message, classified);
+fn print_classified_error(
+    command: &str,
+    message: &str,
+    classified: &ClassifiedError,
+    submission: Option<&crate::diagnostic::Diagnostic>,
+) -> i32 {
+    let envelope = classified_error_envelope(command, message, classified, submission);
     println!(
         "{}",
         serde_json::to_string(&envelope).expect("Machine envelope should serialize")
@@ -90,6 +100,7 @@ fn classified_error_envelope(
     command: &str,
     message: &str,
     classified: &ClassifiedError,
+    submission: Option<&crate::diagnostic::Diagnostic>,
 ) -> MachineEnvelope {
     MachineEnvelope {
         ok: false,
@@ -97,7 +108,10 @@ fn classified_error_envelope(
         data: None,
         error: Some(MachineError {
             code: classified.code.to_string(),
-            message: machine_error_message(message, classified),
+            message: submission.map_or_else(
+                || machine_error_message(message, classified),
+                |diagnostic| sanitize_error_message(&diagnostic.message).into_owned(),
+            ),
         }),
         hints: classified.hints.clone(),
     }
@@ -108,10 +122,13 @@ fn machine_error_message(message: &str, classified: &ClassifiedError) -> String 
         return DEVICE_LOCKED_ERROR_MESSAGE.to_string();
     }
 
-    concise_error_message(message)
+    sanitize_error_message(message).into_owned()
 }
 
 pub fn user_error_message(err: &Error) -> String {
+    if let Some(diagnostic) = recovery_diagnostic(err) {
+        return sanitize_error_message(&diagnostic.message).to_string();
+    }
     sanitize_error_message(&full_error_text(err)).to_string()
 }
 
@@ -138,6 +155,9 @@ pub(crate) fn preserve_legacy_human_error(err: Error) -> Error {
 }
 
 pub fn human_error_message(err: &Error) -> String {
+    if let Some(diagnostic) = recovery_diagnostic(err) {
+        return sanitize_error_message(&diagnostic.message).to_string();
+    }
     let err = err
         .downcast_ref::<LegacyHumanError>()
         .map_or(err, |legacy| &legacy.0);
@@ -156,7 +176,11 @@ pub fn print_human_error(err: &Error) -> i32 {
 }
 
 fn human_typed_diagnostic(err: &Error) -> Option<ClassifiedError> {
-    if err.is::<LegacyHumanError>() {
+    let has_read_server_error = err
+        .chain()
+        .any(|cause| cause.is::<crate::graphql::GraphqlReadServerError>());
+    // Read-server failures use the shared backend contract in both output modes.
+    if err.is::<LegacyHumanError>() && !has_read_server_error {
         return None;
     }
     let has_diagnostic = err
@@ -165,18 +189,7 @@ fn human_typed_diagnostic(err: &Error) -> Option<ClassifiedError> {
         || err
             .chain()
             .any(|cause| cause.is::<crate::diagnostic::Diagnostic>());
-    has_diagnostic.then(|| classify_error(err))
-}
-
-fn concise_error_message(message: &str) -> String {
-    let sanitized = sanitize_error_message(message);
-    let first_line = sanitized.lines().next().unwrap_or_default().trim();
-    let max_chars = 280;
-    if first_line.chars().count() <= max_chars {
-        return first_line.to_string();
-    }
-    let truncated = first_line.chars().take(max_chars).collect::<String>();
-    format!("{truncated}...")
+    (has_diagnostic || has_read_server_error).then(|| classify_error(err))
 }
 
 fn sanitize_error_message(message: &str) -> Cow<'_, str> {
@@ -308,6 +321,39 @@ fn local_read_only_error() -> ClassifiedError {
 }
 
 pub fn classify_error(err: &Error) -> ClassifiedError {
+    let mut classified = classify_error_kind(err);
+    // A retryable token refresh does not authorize repeating an unresolved
+    // trade. Other security/session causes retain their code and exit status.
+    if let Some(diagnostic) = recovery_diagnostic(err) {
+        if classified.code == "refresh_retryable" {
+            classified.code = diagnostic.code;
+            classified.exit_code = diagnostic.exit_code;
+        }
+        classified.hints = diagnostic.hints.clone();
+    }
+    classified
+}
+
+fn recovery_diagnostic(err: &Error) -> Option<&crate::diagnostic::Diagnostic> {
+    let err = err
+        .downcast_ref::<LegacyHumanError>()
+        .map_or(err, |legacy| &legacy.0);
+    err.downcast_ref::<crate::diagnostic::Diagnostic>()
+        .or_else(|| {
+            err.chain()
+                .find_map(|cause| cause.downcast_ref::<crate::diagnostic::Diagnostic>())
+        })
+        .filter(|diagnostic| {
+            matches!(
+                diagnostic.code,
+                "order_submission_failed"
+                    | "trade_reconciliation_required"
+                    | "confirmation_fields_mismatch"
+            )
+        })
+}
+
+fn classify_error_kind(err: &Error) -> ClassifiedError {
     // Durable refresh recovery defines the safe next action, even when its
     // final save failed with a typed storage error that normally advises login.
     if err
@@ -375,14 +421,31 @@ pub fn classify_error(err: &Error) -> ClassifiedError {
 
     // Typed feature diagnostics follow shared security/recovery checks,
     // before legacy feature-text matching.
-    if let Some(diagnostic) = err
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<crate::diagnostic::Diagnostic>())
-    {
-        if text.contains(LOCAL_READ_ONLY_ERROR_PREFIX) {
+    let recovery = recovery_diagnostic(err);
+    if let Some(diagnostic) = recovery.or_else(|| {
+        err.chain()
+            .find_map(|cause| cause.downcast_ref::<crate::diagnostic::Diagnostic>())
+    }) {
+        if err
+            .chain()
+            .any(|cause| cause.to_string().starts_with(LOCAL_READ_ONLY_ERROR_PREFIX))
+        {
             return local_read_only_error();
         }
-        if let Some(classified) = classify_auth_message(&text, &lower) {
+        // Recovery metadata controls advice. Recognize genuine session causes,
+        // without classifying auth wording embedded in the recovery message.
+        if recovery.is_some() {
+            for cause in err.chain() {
+                let message = cause.to_string();
+                if (message.starts_with("No active session")
+                    || message == session_key_relogin_message())
+                    && let Some(classified) =
+                        classify_auth_message(&message, &message.to_lowercase())
+                {
+                    return classified;
+                }
+            }
+        } else if let Some(classified) = classify_auth_message(&text, &lower) {
             return classified;
         }
         return ClassifiedError {
@@ -649,6 +712,14 @@ pub fn classify_error(err: &Error) -> ClassifiedError {
         };
     }
 
+    if text.contains("FRACTIONAL_TRADING_UNAVAILABLE:") {
+        return ClassifiedError {
+            code: "fractional_trading_unavailable",
+            exit_code: 10,
+            hints: vec!["Fractional orders require EIX and portfolio and instrument eligibility. Fractional BUY orders also require a valid minimum order value. Do not change venue or quantity without a new preview and confirmation.".to_string()],
+        };
+    }
+
     if text.contains("TRADE_NOT_TRADABLE:") {
         return ClassifiedError {
             code: "trade_not_tradable",
@@ -674,7 +745,7 @@ pub fn classify_error(err: &Error) -> ClassifiedError {
         return ClassifiedError {
             code: "confirmation_not_found",
             exit_code: 10,
-            hints: vec!["Run phase 1 again to generate a fresh confirmation id.".to_string()],
+            hints: vec!["The original submission identity cannot be established from this confirmation. Check orders and transactions for the original portfolio before another preview; do not submit again if an order exists or the outcome is unclear.".to_string()],
         };
     }
 
@@ -692,7 +763,7 @@ pub fn classify_error(err: &Error) -> ClassifiedError {
         return ClassifiedError {
             code: "confirmation_already_used",
             exit_code: 10,
-            hints: vec!["Run phase 1 again to generate a new confirmation id.".to_string()],
+            hints: vec!["This confirmation was already submitted. Check orders and transactions for the original portfolio; do not submit the same intended order again. A separately intended order needs its own reviewed preview and explicit confirmation.".to_string()],
         };
     }
 
@@ -701,7 +772,7 @@ pub fn classify_error(err: &Error) -> ClassifiedError {
             code: "confirmation_env_mismatch",
             exit_code: 10,
             hints: vec![
-                "Switch to the same env used in phase 1 or generate a new confirmation id."
+                "Use the same environment as phase 1. Reconcile any previous submission outcome before considering a replacement preview."
                     .to_string(),
             ],
         };
@@ -712,7 +783,7 @@ pub fn classify_error(err: &Error) -> ClassifiedError {
             code: "confirmation_fields_mismatch",
             exit_code: 10,
             hints: vec![
-                "Use exactly the phase-1 trade inputs (isin/amount-or-shares/venue/order-type/limit-price/stop-price), or rerun phase 1 if market data changed."
+                "Use exactly the phase-1 trade inputs (isin/amount-or-shares/venue/order-type/limit-price/stop-price). If an earlier submission may have dispatched, reconcile its orders and transactions before a replacement preview."
                     .to_string(),
             ],
         };
@@ -873,7 +944,7 @@ pub fn classify_error(err: &Error) -> ClassifiedError {
             code: "order_submission_failed",
             exit_code: 30,
             hints: vec![
-                "Check the error details before retrying; if the outcome may be ambiguous, check transactions or order status first. Idempotency key reuse still protects an intentional retry."
+                "For the same portfolio, check transactions or order status first. Do not retry or create a new preview if an order exists or the outcome is unclear. Eligible intentional retries retain the original key; backend deduplication checks only the last order per portfolio."
                     .to_string(),
             ],
         };
@@ -927,6 +998,17 @@ pub fn classify_error(err: &Error) -> ClassifiedError {
             code: "backend_http_error",
             exit_code: 30,
             hints: vec!["Inspect backend response and token validity.".to_string()],
+        };
+    }
+
+    if err
+        .chain()
+        .any(|cause| cause.is::<crate::graphql::GraphqlReadServerError>())
+    {
+        return ClassifiedError {
+            code: "backend_graphql_error",
+            exit_code: 30,
+            hints: vec!["The backend could not complete the read. Retry later.".to_string()],
         };
     }
 
@@ -1016,6 +1098,37 @@ mod tests {
     }
 
     #[test]
+    fn recovery_preserves_complete_messages_and_safe_hints_despite_embedded_auth_text() {
+        for code in ["order_submission_failed", "trade_reconciliation_required"] {
+            let error = Error::new(crate::diagnostic::Diagnostic::new(
+                code,
+                30,
+                format!(
+                    "Recovery failed: No active session; {REFRESH_RELOGIN_REQUIRED_PREFIX}; {}; {}",
+                    session_key_relogin_message(),
+                    "storage failure ".repeat(30)
+                ),
+                vec!["Further placement is blocked pending reconciliation.".into()],
+            ));
+            let classified = classify_error(&error);
+            let envelope = serde_json::to_value(classified_error_envelope(
+                "broker.trade.buy",
+                &user_error_message(&error),
+                &classified,
+                recovery_diagnostic(&error),
+            ))
+            .unwrap();
+            assert_eq!(classified.exit_code, 30);
+            assert_eq!(envelope["error"]["code"], code);
+            assert_eq!(envelope["error"]["message"], user_error_message(&error));
+            assert_eq!(
+                envelope["hints"][0],
+                "Further placement is blocked pending reconciliation."
+            );
+        }
+    }
+
+    #[test]
     fn fractional_sell_diagnostic_has_the_same_human_and_machine_recovery() {
         let sellable = crate::broker::trade::SellQuantity::parse("2.5").unwrap();
         let error = crate::broker::trade::resolve_sell_quantity(
@@ -1030,6 +1143,7 @@ mod tests {
             "broker.trade.sell",
             &user_error_message(&error),
             &classified,
+            None,
         ))
         .unwrap();
         assert_eq!(classified.exit_code, 10);
@@ -1049,30 +1163,108 @@ mod tests {
     }
 
     #[test]
+    fn recovery_context_controls_complete_error_output() {
+        for recovery_code in ["order_submission_failed", "trade_reconciliation_required"] {
+            for (cause, code, exit) in [
+                (locked_secure_enclave_error(), "device_locked", 20),
+                (Error::new(SessionChanged), "session_changed", 20),
+                (
+                    crate::auth::refresh_retryable_with_error(
+                        "Verified access token could not be saved. Retry the command",
+                        Error::new(SessionStorageError::secret_store_unavailable(
+                            keyring_core::Error::NoDefaultStore,
+                        )),
+                    )
+                    .into_error(),
+                    recovery_code,
+                    30,
+                ),
+                (anyhow!("No active session for dev"), "no_session", 20),
+                (
+                    anyhow!(session_key_relogin_message()),
+                    "refresh_relogin_required",
+                    20,
+                ),
+                (
+                    Error::new(crate::diagnostic::Diagnostic::new(
+                        "unsupported_trade_suitability_type",
+                        10,
+                        "Use the app instead",
+                        vec!["Request a new preview".into()],
+                    )),
+                    recovery_code,
+                    30,
+                ),
+                (anyhow!("preparation failed"), recovery_code, 30),
+            ] {
+                let message = "Order placement is blocked pending reconciliation.";
+                let error = cause.context(crate::diagnostic::Diagnostic::new(
+                    recovery_code,
+                    30,
+                    message,
+                    vec![message.into()],
+                ));
+                let classified = classify_error(&error);
+                let envelope = serde_json::to_value(classified_error_envelope(
+                    "broker.trade.buy",
+                    &user_error_message(&error),
+                    &classified,
+                    recovery_diagnostic(&error),
+                ))
+                .unwrap();
+                assert_eq!(classified.exit_code, exit);
+                assert_eq!(envelope["error"]["code"], code);
+                assert_eq!(envelope["error"]["message"], message);
+                assert_eq!(envelope["hints"], serde_json::json!([message]));
+                assert_eq!(human_error_message(&error), message);
+                assert_eq!(human_typed_diagnostic(&error), Some(classified));
+                assert_eq!(
+                    human_error_message(&preserve_legacy_human_error(error)),
+                    message
+                );
+            }
+        }
+    }
+
+    #[test]
     fn neutral_diagnostics_preserve_security_and_recovery_precedence() {
-        for (error, expected) in [
-            (locked_secure_enclave_error(), "device_locked"),
-            (anyhow!("{LOCAL_READ_ONLY_ERROR_PREFIX}"), "local_read_only"),
-            (
-                anyhow!("{REFRESH_RETRYABLE_PREFIX} retry safely"),
-                "refresh_retryable",
-            ),
-            (
-                anyhow::Error::new(SessionStorageError::secret_store_unavailable(
-                    keyring_core::Error::NoDefaultStore,
-                )),
-                "secret_storage_unavailable",
-            ),
-            (anyhow::Error::new(SessionChanged), "session_changed"),
+        for diagnostic_code in [
+            "test_contract_invalid",
+            "order_submission_failed",
+            "trade_reconciliation_required",
         ] {
-            let error = error.context(crate::diagnostic::Diagnostic::new(
-                "test_contract_invalid",
-                30,
-                "Fixture failed",
-                Vec::new(),
-            ));
-            assert_eq!(classify_error(&error).code, expected);
-            assert_eq!(human_typed_diagnostic(&error).unwrap().code, expected);
+            for (error, expected) in [
+                (locked_secure_enclave_error(), "device_locked"),
+                (anyhow!("{LOCAL_READ_ONLY_ERROR_PREFIX}"), "local_read_only"),
+                (
+                    anyhow!("{REFRESH_RETRYABLE_PREFIX} retry safely"),
+                    if diagnostic_code == "test_contract_invalid" {
+                        "refresh_retryable"
+                    } else {
+                        diagnostic_code
+                    },
+                ),
+                (
+                    anyhow!("{REFRESH_RELOGIN_REQUIRED_PREFIX} log in again"),
+                    "refresh_relogin_required",
+                ),
+                (
+                    anyhow::Error::new(SessionStorageError::secret_store_unavailable(
+                        keyring_core::Error::NoDefaultStore,
+                    )),
+                    "secret_storage_unavailable",
+                ),
+                (anyhow::Error::new(SessionChanged), "session_changed"),
+            ] {
+                let error = error.context(crate::diagnostic::Diagnostic::new(
+                    diagnostic_code,
+                    30,
+                    "Fixture failed",
+                    Vec::new(),
+                ));
+                assert_eq!(classify_error(&error).code, expected);
+                assert_eq!(human_typed_diagnostic(&error).unwrap().code, expected);
+            }
         }
     }
 
@@ -1130,7 +1322,7 @@ mod tests {
         let err = locked_secure_enclave_error();
         let classified = classify_error(&err);
         let envelope =
-            classified_error_envelope("broker.quote", &user_error_message(&err), &classified);
+            classified_error_envelope("broker.quote", &user_error_message(&err), &classified, None);
         let value = serde_json::to_value(envelope).expect("serialize machine envelope");
 
         assert_eq!(value["ok"], false);
@@ -1220,6 +1412,7 @@ mod tests {
             "broker.portfolio-groups.assign",
             &user_error_message(&err),
             &classified,
+            None,
         );
         let value = serde_json::to_value(envelope).expect("serialize machine envelope");
 
@@ -1304,7 +1497,7 @@ mod tests {
         );
 
         let envelope =
-            classified_error_envelope("broker.chart", &user_error_message(&err), &classified);
+            classified_error_envelope("broker.chart", &user_error_message(&err), &classified, None);
         let value = serde_json::to_value(envelope).expect("serialize machine envelope");
         assert_eq!(value["error"]["code"], "broker_chart_data_unavailable");
         assert_eq!(value["error"]["message"], message);
@@ -1390,7 +1583,7 @@ mod tests {
         assert_eq!(classified.code, "refresh_retryable");
         assert_eq!(classified.exit_code, 30);
         assert_eq!(
-            concise_error_message(&err.to_string()),
+            sanitize_error_message(&err.to_string()),
             "Token refresh succeeded, but token verification is temporarily unavailable."
         );
     }
@@ -1522,7 +1715,7 @@ mod tests {
             assert_eq!(classified.code, "session_changed");
             assert_eq!(classified.exit_code, 20);
             let envelope =
-                classified_error_envelope("whoami", &user_error_message(&error), &classified);
+                classified_error_envelope("whoami", &user_error_message(&error), &classified, None);
             let json = serde_json::to_value(envelope).expect("error envelope");
             assert_eq!(json["ok"], false);
             assert_eq!(json["error"]["code"], "session_changed");
@@ -1745,9 +1938,22 @@ mod tests {
     }
 
     #[test]
-    fn concise_error_message_uses_first_line_only() {
-        let text = "first line\nsecond line";
-        assert_eq!(concise_error_message(text), "first line");
+    fn machine_envelope_preserves_complete_error_chain() {
+        let context = "é".repeat(300);
+        let err = anyhow!("deepest cause")
+            .context("first line\nsecond line")
+            .context(context.clone());
+        let classified = classify_error(&err);
+        let envelope =
+            classified_error_envelope("whoami", &user_error_message(&err), &classified, None);
+        let serialized = serde_json::to_string(&envelope).expect("serialize machine envelope");
+        let decoded: Value = serde_json::from_str(&serialized).expect("machine json envelope");
+
+        assert_eq!(serialized.lines().count(), 1);
+        assert_eq!(
+            decoded["error"]["message"],
+            format!("{context}: first line\nsecond line: deepest cause")
+        );
     }
 
     #[test]
@@ -1800,40 +2006,32 @@ mod tests {
     }
 
     #[test]
-    fn concise_error_message_truncates_long_lines() {
-        let text = "x".repeat(400);
-        let out = concise_error_message(&text);
-        assert!(out.len() < 400);
-        assert!(out.ends_with("..."));
-    }
-
-    #[test]
-    fn concise_error_message_strips_refresh_relogin_prefix() {
+    fn sanitize_error_message_strips_refresh_relogin_prefix() {
         let text = format!("{REFRESH_RELOGIN_REQUIRED_PREFIX} Token refresh requires a new login.");
         assert_eq!(
-            concise_error_message(&text),
+            sanitize_error_message(&text),
             "Token refresh requires a new login."
         );
     }
 
     #[test]
-    fn concise_error_message_strips_local_read_only_prefix() {
+    fn sanitize_error_message_strips_local_read_only_prefix() {
         let text = format!(
             "{LOCAL_READ_ONLY_ERROR_PREFIX} local read-only mode blocks write operation 'BrokerAddToWatchlist'."
         );
         assert_eq!(
-            concise_error_message(&text),
+            sanitize_error_message(&text),
             "local read-only mode blocks write operation 'BrokerAddToWatchlist'."
         );
     }
 
     #[test]
-    fn concise_error_message_strips_trade_control_prefix_and_reason_token() {
+    fn sanitize_error_message_strips_trade_control_prefix_and_reason_token() {
         let text = format!(
             "{LOCAL_TRADE_CONTROL_ISIN_DENIED_PREFIX} local trade controls deny ISIN 'US0378331005' via denied_isins"
         );
         assert_eq!(
-            concise_error_message(&text),
+            sanitize_error_message(&text),
             "local trade controls deny ISIN 'US0378331005' via denied_isins"
         );
     }
@@ -1850,12 +2048,12 @@ mod tests {
     }
 
     #[test]
-    fn concise_error_message_strips_refresh_relogin_prefix_from_contextualized_errors() {
+    fn sanitize_error_message_strips_refresh_relogin_prefix_from_contextualized_errors() {
         let text = format!(
             "Token refresh after unauthorized response failed: {REFRESH_RELOGIN_REQUIRED_PREFIX} Token refresh requires a new login."
         );
         assert_eq!(
-            concise_error_message(&text),
+            sanitize_error_message(&text),
             "Token refresh after unauthorized response failed: Token refresh requires a new login."
         );
     }

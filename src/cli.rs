@@ -1,3 +1,10 @@
+pub(crate) use crate::broker::portfolios::{
+    BrokerPortfoliosArgs,
+    context::{BrokerContextArgs, BrokerContextCommand},
+};
+pub(crate) use crate::broker::price_alerts::{
+    BrokerPriceAlertRemoveArgs, BrokerPriceAlertUpdateArgs,
+};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::broker::transactions::{
@@ -44,6 +51,8 @@ pub enum Commands {
     Overnight(OvernightArgs),
     #[command(about = "Read personal Fixed-Term savings accounts")]
     FixedTerm(FixedTermArgs),
+    #[command(about = "Read personal Retirement accounts")]
+    Retirement(crate::retirement::Args),
     #[command(about = "Read Wealth portfolios and current valuation")]
     Wealth(crate::wealth::WealthArgs),
     #[command(about = "Broker commands")]
@@ -88,7 +97,10 @@ pub struct OvernightArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum OvernightCommand {
-    #[command(about = "List overnight savings account transactions with filters and pagination")]
+    #[command(
+        about = "List overnight savings account transactions with filters and pagination",
+        after_help = crate::overnight::TRANSACTIONS_PAGINATION_HELP
+    )]
     Transactions(OvernightTransactionsArgs),
 }
 
@@ -147,7 +159,10 @@ pub enum BrokerCommand {
         about = "Get broker cash, buying-power, credit, and derivatives-availability breakdown"
     )]
     CashBreakdown(BrokerCashBreakdownArgs),
-    #[command(about = "List broker transactions with filters and pagination")]
+    #[command(
+        about = "List broker transactions with filters and pagination",
+        after_help = crate::broker::transactions::PAGINATION_HELP
+    )]
     Transactions(BrokerTransactionsArgs),
     #[command(about = "Get broker transaction details by transaction id")]
     Transaction(BrokerTransactionArgs),
@@ -173,47 +188,12 @@ pub enum BrokerCommand {
     Quote(BrokerQuoteArgs),
     #[command(about = "Get news summary for a security ISIN")]
     SecurityNews(BrokerSecurityNewsArgs),
-    #[command(about = "List, add, or remove broker price alerts")]
+    #[command(about = "List, add, update, or remove broker price alerts")]
     PriceAlerts(BrokerPriceAlertsArgs),
     #[command(about = "List broker savings plans, inspect options, or add/remove plans")]
     SavingsPlans(BrokerSavingsPlansArgs),
     #[command(about = "Trade commands")]
     Trade(BrokerTradeArgs),
-}
-
-#[derive(Debug, Args)]
-pub struct BrokerContextArgs {
-    #[command(subcommand)]
-    pub command: BrokerContextCommand,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum BrokerContextCommand {
-    #[command(about = "Show current broker context")]
-    Show(BrokerContextShowArgs),
-    #[command(about = "Set the active broker context")]
-    Select(BrokerContextSelectArgs),
-}
-
-#[derive(Debug, Args)]
-pub struct BrokerContextShowArgs {
-    #[arg(long, help = "Print compact JSON")]
-    pub json: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct BrokerContextSelectArgs {
-    #[arg(long, help = "Broker portfolio id")]
-    pub portfolio_id: String,
-
-    #[arg(long, help = "Print compact JSON")]
-    pub json: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct BrokerPortfoliosArgs {
-    #[arg(long, help = "Print compact JSON")]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -259,10 +239,16 @@ pub struct BrokerTransactionsArgs {
     )]
     pub page_size: u16,
 
-    #[arg(long, help = "Pagination cursor from a previous response")]
+    #[arg(
+        long,
+        help = "Securities pagination cursor from a previous response's cursor"
+    )]
     pub cursor: Option<String>,
 
-    #[arg(long, help = "Crypto pagination cursor from a previous response")]
+    #[arg(
+        long,
+        help = "Crypto pagination cursor from a previous response's crypto.cursor"
+    )]
     pub crypto_cursor: Option<String>,
 
     #[arg(
@@ -330,7 +316,10 @@ pub struct BrokerHoldingsArgs {
     #[arg(long, help = "Portfolio id override")]
     pub portfolio_id: Option<String>,
 
-    #[arg(long, help = "Include year-to-date performance points for quote ticks")]
+    #[arg(
+        long,
+        help = "Include available YEAR_TO_DATE market returns in quote_performances and quote_performance_date (empty array if unavailable)"
+    )]
     pub include_year_to_date: bool,
 
     #[arg(
@@ -487,7 +476,10 @@ pub struct BrokerWatchlistArgs {
     #[arg(long, help = "Portfolio id override")]
     pub portfolio_id: Option<String>,
 
-    #[arg(long, help = "Include year-to-date performance points for quote ticks")]
+    #[arg(
+        long,
+        help = "Include available YEAR_TO_DATE market returns in quote_performances and quote_performance_date (empty array if unavailable)"
+    )]
     pub include_year_to_date: bool,
 
     #[arg(
@@ -542,7 +534,10 @@ pub struct BrokerSearchArgs {
     #[arg(long, help = "Portfolio id override")]
     pub portfolio_id: Option<String>,
 
-    #[arg(long, help = "Include year-to-date performance points for quote ticks")]
+    #[arg(
+        long,
+        help = "Include available YEAR_TO_DATE market returns in quote_performances and quote_performance_date (empty array if unavailable)"
+    )]
     pub include_year_to_date: bool,
 
     #[arg(long, help = "Print compact JSON")]
@@ -947,6 +942,8 @@ pub struct BrokerPriceAlertsArgs {
 pub enum BrokerPriceAlertsCommand {
     #[command(about = "Add a broker price alert for a security ISIN or crypto ticker")]
     Add(BrokerPriceAlertAddArgs),
+    #[command(about = "Update a broker price alert by id; reactivate it if inactive")]
+    Update(BrokerPriceAlertUpdateArgs),
     #[command(about = "Remove a broker price alert by alert id")]
     Remove(BrokerPriceAlertRemoveArgs),
 }
@@ -974,18 +971,6 @@ pub struct BrokerPriceAlertAddArgs {
 
     #[arg(long, help = "Alert trigger price (positive decimal)")]
     pub price: String,
-
-    #[arg(long, help = "Print compact JSON")]
-    pub json: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct BrokerPriceAlertRemoveArgs {
-    #[arg(long, help = "Portfolio id override")]
-    pub portfolio_id: Option<String>,
-
-    #[arg(long, help = "Price alert id")]
-    pub alert_id: String,
 
     #[arg(long, help = "Print compact JSON")]
     pub json: bool,
@@ -1121,155 +1106,12 @@ pub struct BrokerSavingsPlanConfigArgs {
     pub json: bool,
 }
 
-#[derive(Debug, Args)]
-pub struct BrokerTradeArgs {
-    #[command(subcommand)]
-    pub command: BrokerTradeCommand,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum BrokerTradeCommand {
-    #[command(about = "Start BUY trade flow (checks, disclosure, and submit)")]
-    Buy(BrokerTradeBuyArgs),
-    #[command(about = "Start SELL trade flow (checks, disclosure, and submit)")]
-    Sell(BrokerTradeSellArgs),
-    #[command(
-        about = "Cancel a pending broker order",
-        after_help = format!("Note:\n  The order ID returned by {EXECUTABLE_NAME} broker trade buy or {EXECUTABLE_NAME} broker trade sell\n  is the same transaction ID shown as id in {EXECUTABLE_NAME} broker transactions.")
-    )]
-    Cancel(BrokerTradeCancelArgs),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum BrokerTradeOrderType {
-    Market,
-    Limit,
-    Stop,
-    StopLimit,
-    /// Sell with a stop that follows favourable price movements.
-    TrailingStop,
-}
-
-#[derive(Debug, Args)]
-pub struct BrokerTradeBuyArgs {
-    #[arg(long, help = "Security ISIN (required for phase 1 and phase 2)")]
-    pub isin: Option<String>,
-
-    #[arg(
-        long,
-        help = "Intended order amount in account currency (positive decimal, mutually exclusive with --shares)"
-    )]
-    pub amount: Option<String>,
-
-    #[arg(
-        long,
-        help = "Shares to buy (positive whole number, mutually exclusive with --amount)"
-    )]
-    pub shares: Option<String>,
-
-    #[arg(long, value_enum, default_value_t = BrokerTradeOrderType::Market, help = "Order type")]
-    pub order_type: BrokerTradeOrderType,
-
-    #[arg(
-        long,
-        help = "Execution price limit (required for --order-type limit or stop-limit)"
-    )]
-    pub limit_price: Option<String>,
-
-    #[arg(
-        long,
-        help = "Activation trigger price (required for --order-type stop or stop-limit)"
-    )]
-    pub stop_price: Option<String>,
-
-    #[arg(long, help = crate::trade_venue::VENUE_OVERRIDE_HELP)]
-    pub venue: Option<String>,
-
-    #[arg(
-        long,
-        help = "Phase 2 confirmation id from phase 1 preview output; run phase 1 args plus --confirm to submit"
-    )]
-    pub confirm: Option<String>,
-
-    #[arg(
-        long,
-        alias = "accept-unsuitable",
-        requires = "confirm",
-        help = "Acknowledge the appropriateness warning when required by the phase 1 preview (phase 2 only)"
-    )]
-    pub acknowledge_appropriateness_warning: bool,
-
-    #[arg(long, help = "Print compact JSON")]
-    pub json: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct BrokerTradeSellArgs {
-    #[arg(long, help = "Security ISIN (required for phase 1 and phase 2)")]
-    pub isin: Option<String>,
-
-    #[arg(
-        long,
-        help = "Shares to sell (positive decimal, required for phase 1 and phase 2)"
-    )]
-    pub shares: Option<String>,
-
-    #[arg(long, value_enum, default_value_t = BrokerTradeOrderType::Market, help = "Order type")]
-    pub order_type: BrokerTradeOrderType,
-
-    #[arg(
-        long,
-        help = "Execution price limit (required for --order-type limit or stop-limit)"
-    )]
-    pub limit_price: Option<String>,
-
-    #[arg(
-        long,
-        help = "Activation trigger price (required for --order-type stop or stop-limit)"
-    )]
-    pub stop_price: Option<String>,
-
-    #[arg(
-        long,
-        conflicts_with = "trail_percent",
-        help = "Trailing-stop distance in EUR; use exactly one of --trail-amount or --trail-percent"
-    )]
-    pub trail_amount: Option<String>,
-
-    #[arg(
-        long,
-        conflicts_with = "trail_amount",
-        help = "Trailing-stop distance in percent (5 means 5%); minimum 0.5%"
-    )]
-    pub trail_percent: Option<String>,
-
-    #[arg(long, help = crate::trade_venue::VENUE_OVERRIDE_HELP)]
-    pub venue: Option<String>,
-
-    #[arg(
-        long,
-        help = "Phase 2 confirmation id from phase 1 preview output; run phase 1 args plus --confirm to submit"
-    )]
-    pub confirm: Option<String>,
-
-    #[arg(long, help = "Print compact JSON")]
-    pub json: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct BrokerTradeCancelArgs {
-    #[arg(
-        long,
-        help = format!("Order ID returned by trade placement; same transaction ID shown as id in {EXECUTABLE_NAME} broker transactions")
-    )]
-    pub order_id: String,
-
-    #[arg(long, help = "Portfolio id override")]
-    pub portfolio_id: Option<String>,
-
-    #[arg(long, help = "Print compact JSON")]
-    pub json: bool,
-}
+// Temporary composition adapter; remove when legacy trade consumers import the
+// feature-owned argument types directly.
+pub(crate) use crate::broker::trade::args::{
+    BrokerTradeArgs, BrokerTradeBuyArgs, BrokerTradeCancelArgs, BrokerTradeCommand,
+    BrokerTradeOrderType, BrokerTradeSellArgs,
+};
 
 #[derive(Debug, Args)]
 pub struct CapabilitiesArgs {
@@ -2688,6 +2530,54 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.to_string().contains("cannot be used with"));
+    }
+
+    #[test]
+    fn broker_price_alerts_update_parses_required_fields() {
+        let cli = Cli::try_parse_from([
+            "sc",
+            "broker",
+            "price-alerts",
+            "update",
+            "--alert-id",
+            "alert-1",
+            "--price",
+            "123.450000000000000001",
+            "--portfolio-id",
+            "portfolio-1",
+            "--json",
+        ])
+        .expect("update parses");
+        let Commands::Broker(BrokerArgs {
+            command: BrokerCommand::PriceAlerts(args),
+        }) = cli.command
+        else {
+            panic!("price alerts")
+        };
+        let Some(BrokerPriceAlertsCommand::Update(args)) = args.command else {
+            panic!("update")
+        };
+        assert_eq!(args.alert_id, "alert-1");
+        assert_eq!(args.price, "123.450000000000000001");
+        assert_eq!(args.portfolio_id.as_deref(), Some("portfolio-1"));
+        assert!(args.json);
+    }
+
+    #[test]
+    fn broker_price_alerts_update_requires_alert_id_and_price() {
+        for fields in [
+            vec![],
+            vec!["--alert-id", "alert-1"],
+            vec!["--price", "123.45"],
+        ] {
+            let mut args = vec!["sc", "broker", "price-alerts", "update"];
+            args.extend(fields);
+            let error = Cli::try_parse_from(args).expect_err("both fields required");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument
+            );
+        }
     }
 
     #[test]

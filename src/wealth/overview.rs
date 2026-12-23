@@ -7,6 +7,7 @@ use crate::active_session::{load_active_session, resolve_active_env};
 use crate::config::AppConfig;
 use crate::graphql::execute_graphql_typed;
 use crate::identity::session_refresh::execute_with_refresh_retry;
+use crate::platform::decimal::{decimal_parts, percentage};
 use crate::session::SessionManager;
 
 #[derive(Debug, clap::Args)]
@@ -149,7 +150,7 @@ fn timestamp(raw: Option<&RawValue>) -> Result<String> {
 fn valid_timestamp(value: &str) -> bool {
     let bytes = value.as_bytes();
     // Require a complete ASCII date and time before parsing calendar values.
-    // Chrono's RFC3339 parser also permits a space separator and leap-second
+    // The shared timestamp parser also permits a space separator and leap-second
     // representations; neither establishes valid backend local calendar/time data.
     if bytes.len() < 19
         || !bytes[..19]
@@ -165,7 +166,7 @@ fn valid_timestamp(value: &str) -> bool {
     {
         return false;
     }
-    if chrono::DateTime::parse_from_rfc3339(value).is_ok() {
+    if crate::platform::timestamp::Timestamp::parse(value).is_some() {
         return true;
     }
     // PFM supplies LocalDateTime. Validate the entire suffix, allowing only
@@ -175,7 +176,12 @@ fn valid_timestamp(value: &str) -> bool {
         || suffix.strip_prefix('.').is_some_and(|fraction| {
             !fraction.is_empty() && fraction.bytes().all(|byte| byte.is_ascii_digit())
         });
-    local_suffix && chrono::NaiveDateTime::parse_from_str(&value[..19], "%Y-%m-%dT%H:%M:%S").is_ok()
+    local_suffix
+        && time::PrimitiveDateTime::parse(
+            &value[..19],
+            time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]"),
+        )
+        .is_ok()
 }
 
 fn decimal(raw: Option<&RawValue>, field: &'static str) -> Result<Option<String>> {
@@ -190,74 +196,6 @@ fn decimal(raw: Option<&RawValue>, field: &'static str) -> Result<Option<String>
     };
     decimal_parts(&value).ok_or_else(|| super::invalid(field))?;
     Ok(Some(value))
-}
-
-// A bounded decimal grammar supports both backend numeric tokens and decimal
-// strings, including exponents. Never parse financial values through f64.
-// Bounds also prevent exponent-driven allocations in human percentage output.
-fn decimal_parts(value: &str) -> Option<(&str, i32, bool)> {
-    if value.is_empty() || value.len() > 256 {
-        return None;
-    }
-    let negative = value.starts_with('-');
-    let unsigned = value.strip_prefix('-').unwrap_or(value);
-    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
-        Some((mantissa, exp)) => {
-            let digits = exp.strip_prefix(['+', '-']).unwrap_or(exp);
-            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let exponent = exp.parse::<i32>().ok()?;
-            if !(-256..=256).contains(&exponent) {
-                return None;
-            }
-            (mantissa, exponent)
-        }
-        None => (unsigned, 0),
-    };
-    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    if integer.is_empty()
-        || !integer.bytes().all(|b| b.is_ascii_digit())
-        || (integer.len() > 1 && integer.starts_with('0'))
-        || !fraction.bytes().all(|b| b.is_ascii_digit())
-        || (mantissa.contains('.') && fraction.is_empty())
-    {
-        return None;
-    }
-    Some((mantissa, integer.len() as i32 + exponent, negative))
-}
-
-fn percentage(value: &Value) -> String {
-    let Some(value) = value.as_str() else {
-        return "<unavailable>".into();
-    };
-    let Some((mantissa, position, negative)) = decimal_parts(value) else {
-        return "<unavailable>".into();
-    };
-    let digits = mantissa.replace('.', "");
-    let position = position + 2;
-    let expanded = if position <= 0 {
-        format!("0.{}{}", "0".repeat((-position) as usize), digits)
-    } else if position as usize >= digits.len() {
-        format!("{}{}", digits, "0".repeat(position as usize - digits.len()))
-    } else {
-        let (whole, fraction) = digits.split_at(position as usize);
-        format!("{whole}.{fraction}")
-    };
-    let expanded = expanded.trim_start_matches('0');
-    let expanded = if expanded.is_empty() {
-        "0".into()
-    } else if expanded.starts_with('.') {
-        format!("0{expanded}")
-    } else {
-        expanded.to_owned()
-    };
-    let number = if expanded.contains('.') {
-        expanded.trim_end_matches('0').trim_end_matches('.')
-    } else {
-        &expanded
-    };
-    format!("{}{number}%", if negative { "-" } else { "" })
 }
 
 pub(super) fn render(payload: &Value) -> Vec<String> {
@@ -290,32 +228,4 @@ pub(super) fn render(payload: &Value) -> Vec<String> {
         ),
         format!("As of: {}", super::text(&payload["as_of"])),
     ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn percentages_scale_exactly_and_bound_exponents() {
-        for (input, expected) in [
-            ("0.123456789012345678901", "12.3456789012345678901%"),
-            ("-0.0123", "-1.23%"),
-            ("0", "0%"),
-            ("-0.0", "-0%"),
-            ("1e-4", "0.01%"),
-            ("1E+3", "100000%"),
-            ("0.0100", "1%"),
-        ] {
-            assert_eq!(percentage(&json!(input)), expected);
-        }
-        for input in [
-            "NaN", "inf", "01", ".5", "1.", " 1", "1e", "1e999999", "1e-257", "1e+257", "true",
-            "1.2.3", "+1",
-        ] {
-            assert!(decimal_parts(input).is_none(), "{input}");
-        }
-        assert_eq!(percentage(&Value::Null), "<unavailable>");
-        assert!(decimal_parts(&"1".repeat(257)).is_none());
-    }
 }

@@ -32,6 +32,7 @@ fn config() -> AppConfig {
             pkcs11: None,
         },
         trade_controls: None,
+        access_controls: None,
     }
 }
 

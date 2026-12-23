@@ -127,6 +127,42 @@ pub struct AppConfig {
     pub auth: RuntimeAuthConfig,
     #[serde(default)]
     pub trade_controls: Option<TradeControlsConfig>,
+    #[serde(default)]
+    pub access_controls: Option<AccessControlsConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccessControlsConfig {
+    #[serde(default, deserialize_with = "deserialize_optional_portfolio_ids")]
+    pub allowed_broker_portfolio_ids: Option<Vec<String>>,
+}
+
+fn deserialize_optional_portfolio_ids<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<Vec<String>>::deserialize(deserializer)?
+        .map(|items| {
+            let mut ids = items
+                .into_iter()
+                .map(|value| {
+                    let id = value.trim();
+                    if id.is_empty() {
+                        return Err(de::Error::custom(
+                            "access_controls.allowed_broker_portfolio_ids entries must be non-empty strings",
+                        ));
+                    }
+                    Ok(id.to_string())
+                })
+                .collect::<std::result::Result<Vec<_>, D::Error>>()?;
+            ids.sort();
+            ids.dedup();
+            Ok(ids)
+        })
+        .transpose()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -342,6 +378,41 @@ pub fn write_private_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     })
 }
 
+/// An error carrying this context occurred after replacement. The new contents
+/// are visible, but completion of permissions/directory durability is uncertain.
+/// Callers must not assume that an error left the previous contents in place.
+#[derive(Debug)]
+pub(crate) struct AtomicFileReplaced;
+
+impl std::fmt::Display for AtomicFileReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("File replacement completed, but final persistence checks failed")
+    }
+}
+
+impl std::error::Error for AtomicFileReplaced {}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AtomicWriteStage {
+    BeforeReplace,
+    Permissions,
+    ParentSync,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_ATOMIC_WRITE: std::cell::Cell<Option<AtomicWriteStage>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn atomic_write_checkpoint(stage: AtomicWriteStage) -> Result<()> {
+    if FAIL_ATOMIC_WRITE.with(|fault| fault.get() == Some(stage)) {
+        anyhow::bail!("injected atomic write failure at {stage:?}");
+    }
+    Ok(())
+}
+
 fn write_private_file_atomic_with<F>(path: &Path, write: F) -> Result<()>
 where
     F: FnOnce(&mut fs::File) -> Result<()>,
@@ -363,13 +434,24 @@ where
         .sync_all()
         .with_context(|| format!("Failed syncing temporary file {}", temp_path.display()))?;
 
+    #[cfg(test)]
+    atomic_write_checkpoint(AtomicWriteStage::BeforeReplace)?;
     temp_file
         .persist(path)
         .map_err(|err| anyhow::Error::new(err.error))
         .with_context(|| format!("Failed persisting file at {}", path.display()))?;
+    // Replacement cannot be rolled back reliably. Preserve this distinction
+    // through anyhow contexts rather than reporting that the old file survived.
+    finish_private_file_replace(path, parent).context(AtomicFileReplaced)
+}
+
+fn finish_private_file_replace(path: &Path, parent: &Path) -> Result<()> {
+    #[cfg(test)]
+    atomic_write_checkpoint(AtomicWriteStage::Permissions)?;
     set_private_file_permissions(path)?;
-    sync_parent_dir(parent)?;
-    Ok(())
+    #[cfg(test)]
+    atomic_write_checkpoint(AtomicWriteStage::ParentSync)?;
+    sync_parent_dir(parent)
 }
 
 fn reject_non_regular_existing_path(path: &Path) -> Result<()> {
@@ -581,6 +663,37 @@ fn home_dir_from_os() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn broker_portfolio_allowlist_config_preserves_absent_empty_and_normalized_ids() {
+        for (source, expected) in [
+            ("", serde_json::Value::Null),
+            ("[access_controls]", serde_json::Value::Null),
+            (
+                "[access_controls]\nallowed_broker_portfolio_ids = []",
+                serde_json::json!([]),
+            ),
+            (
+                "[access_controls]\nallowed_broker_portfolio_ids = [' p-2 ', 'p-1', 'p-2', 'P-1']",
+                serde_json::json!(["P-1", "p-1", "p-2"]),
+            ),
+        ] {
+            let config: super::AppConfig = toml::from_str(source).expect("valid access controls");
+            let value = serde_json::to_value(config).unwrap();
+            assert_eq!(
+                value["access_controls"]["allowed_broker_portfolio_ids"],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn broker_portfolio_allowlist_config_rejects_blank_ids_and_invalid_types() {
+        for value in ["['']", "['  ']", "[12]", "'p-1'", "false"] {
+            let source = format!("[access_controls]\nallowed_broker_portfolio_ids = {value}");
+            assert!(toml::from_str::<super::AppConfig>(&source).is_err());
+        }
+    }
+
     use super::*;
     use std::ffi::OsString;
     use std::io::Write;
@@ -1020,6 +1133,40 @@ module_path = "/usr/lib/opensc-pkcs11.so"
 
         assert!(err.to_string().contains("simulated failure"));
         assert_eq!(fs::read_to_string(&path).expect("read"), "old");
+    }
+
+    #[test]
+    fn atomic_private_write_errors_identify_whether_replacement_completed() {
+        for stage in [
+            AtomicWriteStage::BeforeReplace,
+            AtomicWriteStage::Permissions,
+            AtomicWriteStage::ParentSync,
+        ] {
+            let tmp = temp_config_dir();
+            let path = tmp.path().join("state.json");
+            fs::write(&path, "old").unwrap();
+            FAIL_ATOMIC_WRITE.with(|fault| fault.set(Some(stage)));
+            let result = write_private_file_atomic(&path, b"new");
+            FAIL_ATOMIC_WRITE.with(|fault| fault.set(None));
+            let err = result.unwrap_err().context("caller context");
+            let replaced = stage != AtomicWriteStage::BeforeReplace;
+            assert_eq!(err.downcast_ref::<AtomicFileReplaced>().is_some(), replaced);
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                if replaced { "new" } else { "old" }
+            );
+            assert!(format!("{err:#}").contains("injected atomic write failure"));
+            if replaced {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(
+                        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                        0o600
+                    );
+                }
+            }
+        }
     }
 
     #[test]

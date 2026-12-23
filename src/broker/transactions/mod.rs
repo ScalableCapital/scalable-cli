@@ -1,10 +1,16 @@
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, FixedOffset};
 use serde_json::{Value, json};
 
 use crate::broker_queries::{
     BrokerInput, normalize_optional_non_empty_string, timestamp_value_or_null,
 };
+use crate::platform::timestamp::Timestamp;
+
+pub(crate) const PAGINATION_HELP: &str = "Pagination:
+  count and crypto.count are the numbers of items returned in items and crypto.items.
+  total and crypto.total are deprecated upstream page-count fields, not all-pages counts.
+  Follow cursor with --cursor and crypto.cursor independently with --crypto-cursor
+  until each is null. Keep the same filters; do not infer completion from total or page length.";
 
 const VALID_BROKER_TRANSACTION_TYPE_FILTERS: &[&str] = &[
     "BUY",
@@ -45,6 +51,18 @@ const VALID_BROKER_TRANSACTION_STATUSES: &[&str] = &[
     "CONFIRMED",
 ];
 
+// The crypto backend accepts fewer types than the shared GraphQL input enum.
+// Reinvestment filters are also excluded: the API drops them before forwarding.
+const CRYPTO_TRANSACTION_TYPE_FILTERS: &[&str] = &[
+    "BUY",
+    "SELL",
+    "SAVINGS_PLAN",
+    "TRANSFER_IN",
+    "TRANSFER_OUT",
+    "CURRENCY_SWITCH_BUY",
+    "CURRENCY_SWITCH_SELL",
+];
+
 const CRYPTO_TRANSACTION_STATUSES: &[&str] = &[
     "REQUESTED",
     "PENDING",
@@ -80,6 +98,11 @@ impl NormalizedBrokerTransactionsQueryInput {
 
     fn includes_crypto(&self) -> bool {
         (self.isin.is_none() || self.crypto_ticker.is_some())
+            && self.type_filter.as_ref().is_none_or(|types| {
+                types
+                    .iter()
+                    .any(|kind| CRYPTO_TRANSACTION_TYPE_FILTERS.contains(&kind.as_str()))
+            })
             && self.status.as_ref().is_none_or(|statuses| {
                 statuses
                     .iter()
@@ -265,6 +288,13 @@ pub(crate) fn broker_transactions_variables_from_normalized(
     input: &BrokerInput,
     normalized: &NormalizedBrokerTransactionsQueryInput,
 ) -> Value {
+    let crypto_types: Option<Vec<&str>> = normalized.type_filter.as_ref().map(|types| {
+        types
+            .iter()
+            .map(String::as_str)
+            .filter(|kind| CRYPTO_TRANSACTION_TYPE_FILTERS.contains(kind))
+            .collect()
+    });
     let crypto_status: Option<Vec<&str>> = normalized.status.as_ref().map(|statuses| {
         statuses
             .iter()
@@ -288,7 +318,7 @@ pub(crate) fn broker_transactions_variables_from_normalized(
     let crypto_input = json!({
         "pageSize": normalized.page_size,
         "cursor": normalized.crypto_cursor.clone(),
-        "type": normalized.type_filter.clone(),
+        "type": crypto_types,
         "status": crypto_status,
         "searchTerm": normalized.search_term.clone(),
         "fromTime": normalized.from_time_seconds,
@@ -370,6 +400,7 @@ pub(crate) fn project_broker_transactions_response(
             .collect::<Vec<_>>(),
     };
 
+    // Legacy total fields pass through upstream page counts; count measures returned items.
     Ok(json!({
         "account_id": input.account_id_value(),
         "portfolio_id": input.portfolio_id_value(),
@@ -549,21 +580,21 @@ fn map_crypto_transaction_summary(item: &Value) -> Value {
     })
 }
 
-fn parse_iso_8601_timestamp(raw: &str, field: &str) -> Result<DateTime<FixedOffset>> {
+fn parse_iso_8601_timestamp(raw: &str, field: &str) -> Result<Timestamp> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(anyhow!(
             "Broker input invalid: field '{field}' must be a non-empty ISO-8601 timestamp"
         ));
     }
-    let parsed = DateTime::parse_from_rfc3339(trimmed).map_err(|_| {
+    let parsed = Timestamp::parse(trimmed).ok_or_else(|| {
         anyhow!("Broker input invalid: field '{field}' must be an ISO-8601 timestamp with timezone")
     })?;
     Ok(parsed)
 }
 
-fn epoch_seconds(timestamp: DateTime<FixedOffset>) -> i64 {
-    timestamp.timestamp()
+fn epoch_seconds(timestamp: Timestamp) -> i64 {
+    timestamp.unix_timestamp()
 }
 
 fn normalize_enum_filter_values(values: &[String], field: &str) -> Result<Option<Vec<String>>> {
