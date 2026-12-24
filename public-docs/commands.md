@@ -527,14 +527,17 @@ to restrict CLI-based trading. These do not change backend trading permissions.
 
 ### Recovering from a failed submission
 
-A failed trade command may still have created an order. Before retrying, check
+`order_rejected` (exit 30) reports a confirmed rejection. After successful local
+cleanup, you can request a fresh preview. A rejection of a later retry does not
+resolve an earlier unknown outcome.
+
+Other failed trade commands may still have created an order. Before retrying, check
 `sc broker transactions` or your Scalable app orders for the original portfolio.
 The CLI cannot verify this check for you or your automation.
 
 - If the order exists, do not submit it again.
-- If you cannot tell whether the order exists, do not retry or request another
-  preview. An empty recent transaction list does not prove that no order was
-  created.
+- If you cannot tell whether the order exists, do not retry automatically. An
+  empty recent transaction list does not prove that no order was created.
 - If you have confirmed that no order was created, you may repeat the exact
   command with the same `--confirm` ID before it expires (15 minutes after the
   preview), if the CLI allows the retry.
@@ -560,12 +563,26 @@ keep the `order_id` and do not submit again. In JSON, the warning is
 earlier order was created. New previews stay blocked even after you log out or
 the confirmation expires.
 
-If the saved confirmation has expired or is invalid, checking whether the order
-exists does not clear the block. The CLI has no command to clear it.
+Inspect the saved local record and its attempt reference:
 
-Keep the saved trade information on your device. Do not delete or change it to
-get around the block. Contact support for help. After the issue is resolved,
-review a new preview and confirm it separately.
+```bash
+sc broker trade reset --json
+```
+
+This command does not change the record. To discard the displayed local
+confirmation and allow new previews, pass its attempt reference:
+
+```bash
+sc broker trade reset --attempt <ATTEMPT_REF> --json
+```
+
+Reset works offline, including with expired or damaged state. If the record has
+changed, inspect it again. If no record exists, reset does nothing. Omit `--json`
+for human output.
+
+Reset does not place or cancel an order, or verify its outcome. Check the original
+order before placing a replacement. Any new order needs a fresh preview and
+separate confirmation. If another CLI trade is running, wait for its result.
 
 ## Wealth portfolios and valuation
 

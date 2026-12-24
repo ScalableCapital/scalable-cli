@@ -696,7 +696,7 @@ fn unresolved_identity_survives_preview_replacement_expiry_and_logout() {
             assert!(crate::broker::trade::state::clear_on_logout().is_err());
             assert_eq!(std::fs::read(&path).unwrap(), before);
             assert_eq!(flow.count(), usize::from(recorded_failure));
-            // After independent reconciliation, support can retire this exact
+            // After independent reconciliation, the caller can retire this exact
             // record offline. No production reset infers the remote outcome.
             let archived = flow.tmp.path().join("reconciled-confirmation.json");
             std::fs::rename(&path, &archived).unwrap();
@@ -1231,7 +1231,7 @@ fn retry_validation_failures_require_scoped_reconciliation_without_another_place
         let result = flow.restart(Flow::command(&preview), "");
         assert_eq!(result["code"], "trade_reconciliation_required", "{result}");
         assert!(result["stderr"].as_str().unwrap().contains("original portfolio"), "{result}");
-        assert!(result["wire"]["hints"].to_string().contains("support"), "{result}");
+        assert!(result["wire"]["hints"].to_string().contains("broker trade reset"), "{result}");
         for text in [result["stderr"].to_string(), result["wire"].to_string()] {
             if mode != "amount" {
                 let reason = if mode == "snapshot" { "Fresh confirmation field 'entry_total' changed" } else { "Fresh ex-ante costs differ from the confirmed snapshot" };
@@ -1577,7 +1577,7 @@ fn changed_trading_restrictions_preserve_state_and_give_state_specific_guidance(
                 assert_eq!(result["human_exit"], if unresolved || mode == "read" { 30 } else if matches!(mode, "portfolio" | "current_portfolio") { 10 } else { 1 }, "{result}");
                 if unresolved {
                     assert_failed_retry(&result, &confirmation);
-                    assert!(result["wire"]["hints"].to_string().contains("support"), "{result}");
+                    assert!(result["wire"]["hints"].to_string().contains("broker trade reset"), "{result}");
                     let reason = match mode {
                         "venue" | "missing_venue" => Some("The selected venue is unavailable for this trade"),
                         "denied" => Some("Local trade controls deny this ISIN via denied_isins"),
@@ -1617,4 +1617,267 @@ fn changed_trading_restrictions_preserve_state_and_give_state_specific_guidance(
             }
         }
     }
+}
+
+fn placement_rejection(code: &str) -> Value {
+    json!({"data": null, "errors": [{
+        "message": "private backend explanation",
+        "errorType": "DataFetchingException",
+        "extensions": {"classification": "DataFetchingException"},
+        "path": ["placeOrder"],
+        "validationErrors": {"errorCode": code},
+        "mutationErrors": [{"argument": "", "field": "", "code": code}]
+    }]})
+}
+
+#[test]
+fn placement_rejection_retires_only_the_first_unambiguous_attempt() {
+    for code in [
+        "InsufficientBuyingPower",
+        "OrderRejectedDueToTradingRestrictions",
+        "InsufficientInventory",
+        "FractionalRequestedQuantity",
+        "TickSizeRegimeValidationFailure",
+    ] {
+        let mut flow = Flow::new();
+        let preview = flow.preview("buy");
+        *flow.response.lock().unwrap() = placement_rejection(code).to_string();
+        let result = flow.restart(Flow::command(&preview), "");
+        assert_eq!(
+            result["wire"]["error"]["code"], "order_rejected",
+            "{result}"
+        );
+        assert!(
+            result["wire"]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(code)
+        );
+        assert!(!result.to_string().contains("private backend explanation"));
+        assert!(!flow.tmp.path().join("trade_confirmation_v2.json").exists());
+        flow.restart(Flow::command(&preview), "");
+        flow.preview("buy");
+        assert_eq!(flow.count(), 1);
+    }
+}
+
+#[test]
+fn placement_rejection_stays_definite_when_local_cleanup_fails() {
+    for stage in ["before_remove", "parent_sync"] {
+        let mut flow = Flow::new();
+        let preview = flow.preview("buy");
+        let code = "InsufficientBuyingPower";
+        *flow.response.lock().unwrap() = placement_rejection(code).to_string();
+        crate::broker::trade::confirmation::FAIL_RETIRE.with(|fault| fault.set(Some(stage)));
+
+        let error = execute_test_trade_command(
+            Flow::command(&preview),
+            &flow.config,
+            &mut flow.manager,
+        )
+        .unwrap_err();
+        let classified = crate::machine::classify_error(&error);
+        assert_eq!(classified.code, "order_rejected", "{stage}: {error:#}");
+        assert_eq!(classified.exit_code, 30);
+        let message = error.to_string();
+        assert!(message.contains(code), "{stage}: {message}");
+        assert!(
+            message.contains("Local confirmation cleanup could not be confirmed"),
+            "{stage}: {message}"
+        );
+        assert!(
+            classified.hints.join(" ").contains("broker trade reset"),
+            "{stage}: {classified:?}"
+        );
+        assert!(!message.contains("private backend explanation"));
+        assert!(message.contains(stage), "{stage}: {message}");
+
+        let inspected = crate::broker::trade::reset::execute(
+            &crate::broker::trade::args::BrokerTradeResetArgs {
+                attempt: None,
+                json: true,
+            },
+        )
+        .unwrap();
+        let path = flow.tmp.path().join("trade_confirmation_v2.json");
+        if stage == "before_remove" {
+            assert!(path.exists());
+            assert!(matches!(
+                flow.stored(&preview).submission.state,
+                SubmissionState::InFlight {}
+            ));
+            assert_eq!(inspected["status"], "inspection");
+            assert_eq!(
+                inspected["record"]["scope"]["submission"]["status"],
+                "in_flight"
+            );
+        } else {
+            assert!(!path.exists());
+            assert_eq!(inspected["status"], "no_local_state");
+        }
+        assert_eq!(flow.count(), 1, "{stage}");
+    }
+}
+
+#[test]
+fn placement_rejection_accepts_matching_nested_validation_code() {
+    let mut flow = Flow::new();
+    let preview = flow.preview("buy");
+    let mut response = placement_rejection("InsufficientBuyingPower");
+    response["errors"][0]["extensions"]["validationErrors"] =
+        json!({"errorCode": "InsufficientBuyingPower"});
+    *flow.response.lock().unwrap() = response.to_string();
+    let result = flow.restart(Flow::command(&preview), "");
+    assert_eq!(result["wire"]["error"]["code"], "order_rejected", "{result}");
+    assert!(!flow.tmp.path().join("trade_confirmation_v2.json").exists());
+    assert_eq!(flow.count(), 1);
+}
+
+#[test]
+fn placement_rejection_preserves_earlier_uncertainty_and_conflicting_evidence() {
+    for case in [
+        "retry",
+        "unknown",
+        "mixed",
+        "conflict",
+        "other_path",
+        "partial",
+        "missing",
+        "extensions",
+        "nested_conflict",
+        "nested_unknown",
+        "nested_null",
+        "nested_missing_code",
+        "nested_non_string",
+        "nested_array",
+    ] {
+        let mut flow = Flow::new();
+        let preview = flow.preview_with_prior_attempt("sell", case == "retry");
+        let mut response = placement_rejection("InsufficientInventory");
+        match case {
+            "retry" => (),
+            "unknown" => response = placement_rejection("NewCode"),
+            "mixed" => response["errors"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"message":"other failure"})),
+            "conflict" => {
+                response["errors"][0]["mutationErrors"][0]["code"] =
+                    json!("InsufficientBuyingPower")
+            }
+            "other_path" => response["errors"][0]["path"] = json!(["placeOrder", "orderData"]),
+            "partial" => response["data"] = json!({"placeOrder":{"orderData":{"orderId":" "}}}),
+            "missing" => response["errors"][0]["mutationErrors"] = json!([]),
+            "extensions" => {
+                response["errors"][0]["extensions"]["code"] = json!("INTERNAL_SERVER_ERROR")
+            }
+            "nested_conflict" => {
+                response["errors"][0]["extensions"]["validationErrors"] =
+                    json!({"errorCode": "InsufficientBuyingPower"})
+            }
+            "nested_unknown" => {
+                response["errors"][0]["extensions"]["validationErrors"] =
+                    json!({"errorCode": "NewCode"})
+            }
+            "nested_null" => {
+                response["errors"][0]["extensions"]["validationErrors"] = Value::Null
+            }
+            "nested_missing_code" => {
+                response["errors"][0]["extensions"]["validationErrors"] = json!({})
+            }
+            "nested_non_string" => {
+                response["errors"][0]["extensions"]["validationErrors"] = json!({"errorCode": 1})
+            }
+            "nested_array" => {
+                response["errors"][0]["extensions"]["validationErrors"] =
+                    json!([{"errorCode": "InsufficientInventory"}])
+            }
+            _ => unreachable!(),
+        }
+        *flow.response.lock().unwrap() = response.to_string();
+        let result = flow.restart(Flow::command(&preview), "");
+        assert_eq!(
+            result["code"], "order_submission_failed",
+            "{case}: {result}"
+        );
+        assert!(matches!(
+            flow.stored(&preview).submission.state,
+            SubmissionState::Retryable {}
+        ));
+        assert_eq!(flow.count(), 1 + usize::from(case == "retry"));
+    }
+}
+
+#[test]
+fn placement_rejection_never_overrides_an_acknowledgement() {
+    let mut flow = Flow::new();
+    let preview = flow.preview("buy");
+    let mut response = placement_rejection("InsufficientBuyingPower");
+    response["data"] = json!({"placeOrder":{"orderData":{"orderId":"accepted-order"}}});
+    *flow.response.lock().unwrap() = response.to_string();
+    let result = flow.restart(Flow::command(&preview), "");
+    assert_eq!(
+        result["ok"]["result"]["order_submission"]["order_id"], "accepted-order",
+        "{result}"
+    );
+    assert_eq!(flow.count(), 1);
+}
+
+fn reject_next_placement(flow: &mut Flow) -> mockito::Mock {
+    flow.server
+        .mock("POST", "/")
+        .match_body(Matcher::PartialJson(json!({"operation_name":"placeOrder"})))
+        .with_body(placement_rejection("InsufficientBuyingPower").to_string())
+        .expect(1)
+        .create()
+}
+
+#[test]
+fn placement_rejection_after_nonce_replay_preserves_uncertainty() {
+    let mut flow = Flow::new();
+    let preview = flow.preview("buy");
+    let challenge = flow
+        .server
+        .mock("POST", "/")
+        .match_body(Matcher::PartialJson(json!({"operation_name":"placeOrder"})))
+        .with_status(401)
+        .with_header("DPoP-Nonce", "nonce-1")
+        .with_body(r#"{"error":"use_dpop_nonce"}"#)
+        .expect(1)
+        .create();
+    let rejection = reject_next_placement(&mut flow);
+    let result = flow.restart(Flow::command(&preview), "");
+    challenge.assert();
+    rejection.assert();
+    assert_eq!(result["code"], "order_submission_failed", "{result}");
+    assert!(
+        result["wire"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("InsufficientBuyingPower")
+    );
+    assert!(matches!(
+        flow.stored(&preview).submission.state,
+        SubmissionState::Retryable {}
+    ));
+}
+
+#[test]
+fn placement_rejection_after_session_replay_preserves_uncertainty() {
+    let mut flow = Flow::new();
+    let mut session = sample_stored_session(crate::channel::current_env());
+    session.session.refresh_token = Some("refresh-token".into());
+    flow.manager.save_active(&session).unwrap();
+    let preview = flow.preview("buy");
+    session.session.access_token = "newer-test-token".into();
+    let challenge = flow.unauthorized_placement(Some(session));
+    let rejection = reject_next_placement(&mut flow);
+    let result = flow.restart(Flow::command(&preview), "");
+    challenge.assert();
+    rejection.assert();
+    assert_eq!(result["code"], "order_submission_failed", "{result}");
+    assert!(matches!(
+        flow.stored(&preview).submission.state,
+        SubmissionState::Retryable {}
+    ));
 }

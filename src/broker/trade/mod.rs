@@ -7,6 +7,7 @@ pub(crate) mod controls;
 mod exact_decimal;
 pub(crate) mod numeric;
 mod quantity;
+pub(crate) mod reset;
 pub(crate) mod selection;
 pub(crate) mod state;
 pub(crate) mod submission;

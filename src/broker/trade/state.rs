@@ -14,6 +14,16 @@ pub(crate) struct TradeStateLock {
 }
 
 impl TradeStateLock {
+    pub(crate) fn for_reset() -> Result<Self> {
+        let file = crate::platform::state_lock::try_acquire("trade_state.lock", "trade state")?
+            .ok_or_else(|| crate::diagnostic::Diagnostic::new(
+                "trade_reset_busy", 30,
+                "Another trade operation is active. The local record was not reset.",
+                vec!["Wait for the active operation to finish, then inspect the local record again.".into()],
+            ))?;
+        Ok(Self { _file: file })
+    }
+
     pub(crate) fn acquire() -> Result<Self> {
         Ok(Self {
             _file: crate::platform::state_lock::acquire("trade_state.lock", "trade state")?,

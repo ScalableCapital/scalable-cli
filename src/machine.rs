@@ -422,10 +422,13 @@ fn classify_error_kind(err: &Error) -> ClassifiedError {
     // Typed feature diagnostics follow shared security/recovery checks,
     // before legacy feature-text matching.
     let recovery = recovery_diagnostic(err);
-    if let Some(diagnostic) = recovery.or_else(|| {
-        err.chain()
-            .find_map(|cause| cause.downcast_ref::<crate::diagnostic::Diagnostic>())
-    }) {
+    if let Some(diagnostic) = recovery
+        .or_else(|| err.downcast_ref::<crate::diagnostic::Diagnostic>())
+        .or_else(|| {
+            err.chain()
+                .find_map(|cause| cause.downcast_ref::<crate::diagnostic::Diagnostic>())
+        })
+    {
         if err
             .chain()
             .any(|cause| cause.to_string().starts_with(LOCAL_READ_ONLY_ERROR_PREFIX))

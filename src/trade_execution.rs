@@ -4088,7 +4088,7 @@ mod tests {
                 "{error:#}"
             );
             let classified = crate::machine::classify_error(&error);
-            assert!(classified.hints.join(" ").contains("support"));
+            assert!(classified.hints.join(" ").contains("broker trade reset"));
             assert!(!classified.hints.join(" ").contains("request a new preview"));
             assert!(crate::machine::human_error_message(&error).contains(confirmation_id));
             assert!(

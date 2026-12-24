@@ -52,6 +52,9 @@ pub struct ConfirmationPhase1Input {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Submission {
     pub idempotency_key: String,
+    // Changes on each authorized dispatch, including retries of the same identity.
+    #[serde(default)]
+    pub generation: u64,
     pub state: SubmissionState,
 }
 
@@ -76,6 +79,7 @@ impl Submission {
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
         let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         Self {
+            generation: 0,
             idempotency_key: format!(
                 "{}-{}-{}-{}-{}",
                 &hex[..8],
@@ -131,9 +135,13 @@ pub(crate) fn reconciliation_required() -> anyhow::Error {
 
 fn reconciliation_diagnostic() -> Diagnostic {
     Diagnostic::new(
-        "trade_reconciliation_required", 30,
+        "trade_reconciliation_required",
+        30,
         "Trade submission state requires reconciliation. Check orders and transactions for the original portfolio before any further submission; do not create another preview while the outcome is unclear.",
-        vec!["Retain the existing local trade state. Contact support for scoped recovery after establishing the original outcome; no replacement submission key was allocated.".into()],
+        vec![format!(
+            "Check the original outcome, then run {} broker trade reset to inspect and deliberately clear the local record. Reset does not cancel an order or verify its outcome.",
+            crate::platform::EXECUTABLE_NAME
+        )],
     )
 }
 
@@ -317,6 +325,12 @@ pub fn record_submission_state(
             if !order_id.trim().is_empty() => {}
         _ => return Err(reconciliation_required()),
     }
+    if matches!(next, SubmissionState::InFlight {}) {
+        submission.generation = submission
+            .generation
+            .checked_add(1)
+            .ok_or_else(reconciliation_required)?;
+    }
     submission.state = next;
     save_store(&store)
 }
@@ -373,6 +387,87 @@ pub fn delete_confirmation_store(_state: &TradeStateLock) -> Result<()> {
             )
         }),
     }
+}
+
+/// Retire the current record while the caller holds the trade-state lock.
+/// Explicit reset checks its reference first; known rejection already owns dispatch.
+pub(crate) fn retire_confirmation_store(_state: &TradeStateLock) -> Result<()> {
+    let path = confirmation_file_path()?;
+    let parent = path.parent().context("Trade state path has no parent")?;
+    #[cfg(test)]
+    retirement_checkpoint("before_remove")?;
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("The local trade record could not be removed"),
+    }
+    let persist_removal = || -> Result<()> {
+        #[cfg(test)]
+        retirement_checkpoint("parent_sync")?;
+        crate::config::sync_parent_dir(parent)
+    };
+    persist_removal().map_err(|error| error.context(Diagnostic::new(
+            "trade_reset_persistence_uncertain", 30,
+            "The local trade record was removed, but its removal could not be confirmed durable. Inspect the local record again before continuing.",
+            vec!["Reset does not cancel an order or establish its outcome.".into()],
+        )))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_RETIRE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn retirement_checkpoint(stage: &'static str) -> Result<()> {
+    FAIL_RETIRE.with(|fault| {
+        if fault.get() == Some(stage) {
+            fault.set(None);
+            anyhow::bail!("Injected retirement failure: {stage}");
+        }
+        Ok(())
+    })
+}
+
+/// Inspect exact bytes even when the saved scope cannot be trusted.
+pub(crate) fn inspect_confirmation_store(_state: &TradeStateLock) -> Result<Option<Value>> {
+    let path = confirmation_file_path()?;
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => {
+            anyhow::bail!("The local trade record is not a regular file and cannot be inspected")
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("The local trade record could not be inspected"),
+    }
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("The local trade record could not be read"),
+    };
+    let digest = Sha256::digest(&raw);
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let reference = format!("scr1_{hex}");
+    let valid = serde_json::from_slice::<ConfirmationStore>(&raw)
+        .ok()
+        .and_then(|store| store.pending)
+        .filter(|confirmation| confirmation.validate().is_ok());
+    let scope = valid.as_ref().map(|confirmation| {
+        serde_json::json!({
+            "confirmation_id": confirmation.confirmation_id,
+            "environment": confirmation.env,
+            "account_id": confirmation.account_id,
+            "portfolio_id": confirmation.portfolio_id,
+            "side": confirmation.side,
+            "isin": confirmation.fields.isin,
+            "submission": confirmation.submission.state,
+        })
+    });
+    Ok(Some(serde_json::json!({
+        "attempt": reference,
+        "state": if valid.is_some() { "saved" } else { "damaged" },
+        "scope": scope,
+    })))
 }
 
 fn required_non_empty(input: &str, field: &str) -> Result<String> {

@@ -2,13 +2,15 @@
 
 use super::confirmation::{
     SubmissionState, TradeConfirmation, confirmation_context, reconciliation_required_for,
-    record_submission_state,
+    record_submission_state, retire_confirmation_store,
 };
 use super::state::TradeStateLock;
 use crate::active_session::load_active_session;
 use crate::config::{AppConfig, TargetEnv};
 use crate::diagnostic::Diagnostic;
-use crate::graphql::{LOCAL_READ_ONLY_ERROR_PREFIX, execute_graphql_with_headers};
+use crate::graphql::{
+    GraphqlApplicationError, LOCAL_READ_ONLY_ERROR_PREFIX, execute_graphql_with_headers,
+};
 use crate::identity::session_refresh::execute_with_refresh_retry;
 use crate::session::SessionManager;
 use crate::trade::{TRADE_PLACE_ORDER_MUTATION, parse_place_order_result};
@@ -75,7 +77,7 @@ pub(crate) fn execute(
             return error;
         }
         let guidance = if error.is::<crate::config::AtomicFileReplaced>() {
-            "Local in-flight state was replaced, but its durability could not be confirmed. Further placement is blocked pending reconciliation; retain the state and contact support."
+            &format!("Local in-flight state was replaced, but its durability could not be confirmed. Further placement is blocked pending reconciliation; inspect local state with '{} broker trade reset'.", crate::platform::EXECUTABLE_NAME)
         } else if reused {
             "The previous local state was retained. The earlier submission outcome remains unresolved. Only after establishing non-placement, intentionally retry the exact phase-2 command if its checks permit it and the confirmation is still valid. Do not retry or create a new preview if an order exists or the outcome is unclear."
         } else {
@@ -90,6 +92,7 @@ pub(crate) fn execute(
             vec![guidance, context, cause],
         ).into()
     })?;
+    let mut dispatches = 0;
     let response = execute_with_refresh_retry(
         session_manager,
         env,
@@ -97,23 +100,27 @@ pub(crate) fn execute(
         &mut session,
         loaded.access_context,
         &options,
-        |token| match execute_graphql_with_headers(
-            &env_cfg.graphql_url,
-            token,
-            TRADE_PLACE_ORDER_MUTATION,
-            &variables,
-            Some("placeOrder"),
-            loaded.access_context,
-            &place_order_headers(&submission.idempotency_key),
-            &options,
-        ) {
-            Ok(data) => parse_place_order_result(&data),
-            Err(error) => {
-                let acknowledged = error
-                    .downcast_ref::<crate::graphql::GraphqlPartialData>()
-                    .and_then(|partial| serde_json::from_str::<Value>(partial.data.get()).ok())
-                    .and_then(|data| parse_place_order_result(&data).ok());
-                acknowledged.ok_or(error)
+        |token| {
+            dispatches += 1;
+            match execute_graphql_with_headers(
+                &env_cfg.graphql_url,
+                token,
+                TRADE_PLACE_ORDER_MUTATION,
+                &variables,
+                Some("placeOrder"),
+                loaded.access_context,
+                &place_order_headers(&submission.idempotency_key),
+                &options,
+            ) {
+                Ok(data) => parse_place_order_result(&data),
+                Err(error) => {
+                    let acknowledged = error
+                        .downcast_ref::<GraphqlApplicationError>()
+                        .and_then(|partial| partial.data.as_ref())
+                        .and_then(|data| serde_json::from_str::<Value>(data.get()).ok())
+                        .and_then(|data| parse_place_order_result(&data).ok());
+                    acknowledged.ok_or(error)
+                }
             }
         },
     );
@@ -143,6 +150,32 @@ pub(crate) fn execute(
             Ok(result)
         }
         Err(err) => {
+            // A later rejection cannot settle a previous dispatch, including
+            // transparent retries for session refresh or a nonce challenge.
+            if !reused
+                && dispatches == 1
+                && let Some(response) = err.downcast_ref::<GraphqlApplicationError>()
+                && !response.nonce_retried
+                && let Some(code) = rejection_code(response)
+            {
+                let guidance = match retire_confirmation_store(state) {
+                    Ok(()) => "Request a fresh preview to place a new order.".to_owned(),
+                    Err(error) => format!(
+                        "Local confirmation cleanup could not be confirmed. Inspect local state with '{} broker trade reset'. Local persistence error: {error:#}",
+                        crate::platform::EXECUTABLE_NAME
+                    ),
+                };
+                return Err(Diagnostic::new(
+                    "order_rejected",
+                    30,
+                    format!(
+                        "ORDER_REJECTED: The order was rejected ({code}). {}. {guidance}",
+                        confirmation_context(confirmation)
+                    ),
+                    vec![guidance],
+                )
+                .into());
+            }
             let recovery = match record_submission_state(
                 state,
                 &confirmation.confirmation_id,
@@ -166,6 +199,50 @@ pub(crate) fn execute(
                 recovery,
             ))
         }
+    }
+}
+
+fn rejection_code(response: &GraphqlApplicationError) -> Option<&str> {
+    if let Some(data) = &response.data {
+        let value: Value = serde_json::from_str(data.get()).ok()?;
+        if !value.get("placeOrder")?.is_null() {
+            return None;
+        }
+    }
+    let [error] = response.errors.as_array()?.as_slice() else {
+        return None;
+    };
+    let [mutation] = error.get("mutationErrors")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let code = error.get("validationErrors")?.get("errorCode")?.as_str()?;
+    if error.get("path")? != &json!(["placeOrder"])
+        || error
+            .get("errorType")
+            .is_some_and(|kind| kind != "DataFetchingException")
+        || error.get("extensions").is_some_and(|extensions| {
+            !extensions.is_object()
+                || extensions.get("code").is_some()
+                || extensions
+                    .get("classification")
+                    .is_some_and(|kind| kind != "DataFetchingException")
+                || extensions
+                    .get("validationErrors")
+                    .is_some_and(|validation| {
+                        validation.get("errorCode").and_then(Value::as_str) != Some(code)
+                    })
+        })
+        || mutation.get("code")?.as_str()? != code
+    {
+        return None;
+    }
+    match code {
+        "InsufficientBuyingPower"
+        | "OrderRejectedDueToTradingRestrictions"
+        | "InsufficientInventory"
+        | "FractionalRequestedQuantity"
+        | "TickSizeRegimeValidationFailure" => Some(code),
+        _ => None,
     }
 }
 
@@ -211,8 +288,9 @@ pub(crate) fn before_dispatch_error(
     let context = confirmation_context(confirmation);
     let guidance = "No placement request was sent in this call. The earlier submission outcome remains unresolved. Check orders and transactions for the original portfolio; do not submit again or create a new preview if an order exists or the outcome is unclear.";
     let recovery = format!(
-        "Only after establishing non-placement, intentionally retry the exact phase-2 command if its checks permit it and the confirmation is still valid (until epoch {}). If the outcome remains unclear or the exact confirmation cannot validate, retain the local state and contact support for scoped recovery.",
-        confirmation.expires_at_epoch
+        "Only after establishing non-placement, intentionally retry the exact phase-2 command if its checks permit it and the confirmation is still valid (until epoch {}). If the outcome remains unclear or the exact confirmation cannot validate, inspect local state with '{} broker trade reset'.",
+        confirmation.expires_at_epoch,
+        crate::platform::EXECUTABLE_NAME
     );
     let detail = recovery_cause_hint(&error)
         .or_else(|| {
@@ -302,6 +380,14 @@ fn recovery_cause_hint(error: &anyhow::Error) -> Option<String> {
 fn submission_failure_detail(error: &anyhow::Error) -> String {
     if let Some(detail) = recovery_cause_hint(error) {
         return detail;
+    }
+    if let Some(code) = error
+        .downcast_ref::<GraphqlApplicationError>()
+        .and_then(rejection_code)
+    {
+        return format!(
+            "The latest request was rejected ({code}), but an earlier request remains unresolved"
+        );
     }
     // External error text cannot supply recovery instructions after placement.
     "No usable order acknowledgement was received".into()

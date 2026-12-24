@@ -119,6 +119,26 @@ pub fn run() -> Result<()> {
     };
     let execution_context = ExecutionContext::from_command(&command);
 
+    if let Commands::Broker(args) = &command
+        && let BrokerCommand::Trade(trade) = &args.command
+        && let BrokerTradeCommand::Reset(args) = &trade.command
+    {
+        let data = match crate::broker::trade::reset::execute(args) {
+            Ok(data) => data,
+            Err(err) if execution_context.requests_machine_output() => {
+                let exit_code = print_error(execution_context.command_name, &err);
+                std::process::exit(exit_code);
+            }
+            Err(err) => return Err(err),
+        };
+        if execution_context.requests_machine_output() {
+            print_success(execution_context.command_name, data);
+        } else {
+            print_human_lines(&crate::broker::trade::reset::render(&data));
+        }
+        return Ok(());
+    }
+
     let config = AppConfig::load_or_default()?;
     let mut session_manager = SessionManager::new(&config)?;
 
@@ -620,6 +640,7 @@ fn broker_command_requests_json(command: &BrokerCommand) -> bool {
             BrokerTradeCommand::Buy(args) => args.json,
             BrokerTradeCommand::Sell(args) => args.json,
             BrokerTradeCommand::Cancel(args) => args.json,
+            BrokerTradeCommand::Reset(args) => args.json,
         },
     }
 }
@@ -960,10 +981,12 @@ fn machine_capabilities(config: &AppConfig) -> Value {
             "broker.trade.buy",
             "broker.trade.sell",
             "broker.trade.cancel",
+            "broker.trade.reset",
             "capabilities"
         ],
         "command_metadata": {
             "quotes": quotes::capability_metadata(),
+            "broker.trade.reset": crate::broker::trade::reset::capability_metadata(),
             "broker.chart": {
                 "targets": ["security", "portfolio"],
                 "historical_only": true
@@ -1161,6 +1184,7 @@ fn broker_trade_machine_command_name(command: &BrokerTradeCommand) -> &'static s
         BrokerTradeCommand::Buy(_) => "broker.trade.buy",
         BrokerTradeCommand::Sell(_) => "broker.trade.sell",
         BrokerTradeCommand::Cancel(_) => "broker.trade.cancel",
+        BrokerTradeCommand::Reset(_) => "broker.trade.reset",
     }
 }
 

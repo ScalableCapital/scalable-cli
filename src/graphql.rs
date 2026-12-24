@@ -41,30 +41,34 @@ struct GraphqlRequest<'a, T: Serialize> {
 struct GraphqlResponse {
     data: Option<Box<RawValue>>,
     errors: Option<Value>,
+    #[serde(skip)]
+    nonce_retried: bool,
 }
 
-/// Partial data remains an error; the feature may recognize an acknowledgement
-/// before deciding whether an authentication retry is safe. Never display data.
-pub(crate) struct GraphqlPartialData {
-    pub(crate) data: Box<RawValue>,
+/// Keep structured evidence for feature-specific recovery, even without partial
+/// data. Only the existing sanitized message may be displayed or debugged.
+pub(crate) struct GraphqlApplicationError {
+    pub(crate) data: Option<Box<RawValue>>,
+    pub(crate) errors: Value,
+    pub(crate) nonce_retried: bool,
     message: String,
 }
 
-impl std::fmt::Debug for GraphqlPartialData {
+impl std::fmt::Debug for GraphqlApplicationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GraphqlPartialData")
+        f.debug_struct("GraphqlApplicationError")
             .field("message", &self.message)
             .finish_non_exhaustive()
     }
 }
 
-impl std::fmt::Display for GraphqlPartialData {
+impl std::fmt::Display for GraphqlApplicationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for GraphqlPartialData {}
+impl std::error::Error for GraphqlApplicationError {}
 
 /// A structured server failure from a read. Root classifies this only after
 /// existing security, recovery and domain outcomes have had precedence.
@@ -377,10 +381,11 @@ fn send_graphql<T: Serialize>(
         }
 
         let status = response.status();
-        let parsed = response
+        let mut parsed = response
             .json::<GraphqlResponse>()
             .context("Failed to parse GraphQL JSON response")?;
 
+        parsed.nonce_retried = attempt != 0;
         return Ok((status, parsed));
     }
 
@@ -411,10 +416,13 @@ fn decode_graphql_data<R: DeserializeOwned>(
         {
             return Err(GraphqlReadServerError(message).into());
         }
-        return Err(match response.data {
-            Some(data) => GraphqlPartialData { data, message }.into(),
-            None => anyhow::anyhow!(message),
-        });
+        return Err(GraphqlApplicationError {
+            data: response.data,
+            errors,
+            nonce_retried: response.nonce_retried,
+            message,
+        }
+        .into());
     }
     let data = response.data.context("GraphQL response missing data")?;
     serde_json::from_str(data.get()).context("Failed to parse GraphQL JSON response data")
@@ -957,8 +965,14 @@ mod tests {
             }))
             .unwrap();
             let error = decode_graphql_data::<Value>(response, Some(operation), query).unwrap_err();
-            let data = error.downcast_ref::<GraphqlPartialData>().unwrap();
-            assert!(data.data.get().contains("sensitive-order-id"));
+            let data = error.downcast_ref::<GraphqlApplicationError>().unwrap();
+            assert!(
+                data.data
+                    .as_ref()
+                    .unwrap()
+                    .get()
+                    .contains("sensitive-order-id")
+            );
             assert!(error.to_string().contains(code));
             for rendered in [
                 format!("{error:#}"),
@@ -971,6 +985,7 @@ mod tests {
                 GraphqlResponse {
                     data: None,
                     errors: Some(errors),
+                    nonce_retried: false,
                 },
                 Some(operation),
                 query,

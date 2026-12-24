@@ -10,6 +10,8 @@ pub struct BrokerTradeArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum BrokerTradeCommand {
+    #[command(about = "Inspect or reset the saved local trade confirmation")]
+    Reset(BrokerTradeResetArgs),
     #[command(about = "Start BUY trade flow (checks, disclosure, and submit)")]
     Buy(BrokerTradeBuyArgs),
     #[command(about = "Start SELL trade flow (checks, disclosure, and submit)")]
@@ -19,6 +21,17 @@ pub enum BrokerTradeCommand {
         after_help = format!("Note:\n  The order ID returned by {EXECUTABLE_NAME} broker trade buy or {EXECUTABLE_NAME} broker trade sell\n  is the same transaction ID shown as id in {EXECUTABLE_NAME} broker transactions.")
     )]
     Cancel(BrokerTradeCancelArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BrokerTradeResetArgs {
+    #[arg(
+        long,
+        help = "Reset the exact local record shown by running this command without --attempt"
+    )]
+    pub attempt: Option<String>,
+    #[arg(long, help = "Print compact JSON")]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

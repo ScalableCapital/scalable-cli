@@ -2068,7 +2068,7 @@ dependencies = [
 
 [[package]]
 name = "scalable-cli"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",

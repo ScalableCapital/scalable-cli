@@ -469,7 +469,7 @@ fn reject_non_regular_existing_path(path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn sync_parent_dir(dir: &Path) -> Result<()> {
+pub(crate) fn sync_parent_dir(dir: &Path) -> Result<()> {
     let dir_handle = fs::File::open(dir)
         .with_context(|| format!("Failed opening parent directory {}", dir.display()))?;
 
@@ -496,7 +496,7 @@ fn is_unsupported_directory_sync_error(err: &std::io::Error) -> bool {
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir(_dir: &Path) -> Result<()> {
+pub(crate) fn sync_parent_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
 

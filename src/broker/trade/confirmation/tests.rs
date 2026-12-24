@@ -89,6 +89,201 @@ fn sample_confirmation(nonce: &str) -> TradeConfirmation {
     }
 }
 
+fn reset_args(attempt: Option<&str>) -> super::super::args::BrokerTradeResetArgs {
+    super::super::args::BrokerTradeResetArgs {
+        attempt: attempt.map(str::to_owned),
+        json: false,
+    }
+}
+
+#[test]
+fn reset_reports_removal_and_durability_failures_accurately() {
+    let _lock = crate::lock_test_env();
+    let (_tmp, config_dir) = temp_config_dir();
+    let _guard = EnvGuard::set("SC_CONFIG_DIR", config_dir);
+    let path = confirmation_file_path().unwrap();
+    for stage in ["before_remove", "parent_sync"] {
+        fs::write(&path, b"damaged-state").unwrap();
+        let inspection = super::super::reset::execute(&reset_args(None)).unwrap();
+        FAIL_RETIRE.with(|fault| fault.set(Some(stage)));
+        let error =
+            super::super::reset::execute(&reset_args(inspection["record"]["attempt"].as_str()))
+                .unwrap_err();
+        assert!(format!("{error:#}").contains(stage));
+        if stage == "before_remove" {
+            assert_eq!(fs::read(&path).unwrap(), b"damaged-state");
+        } else {
+            assert_eq!(
+                crate::machine::classify_error(&error).code,
+                "trade_reset_persistence_uncertain"
+            );
+            assert!(!path.exists());
+            let inspected = super::super::reset::execute(&reset_args(None)).unwrap();
+            assert_eq!(inspected["status"], "no_local_state");
+        }
+    }
+}
+
+#[test]
+fn reset_cannot_retire_a_new_preview_using_the_previous_reference() {
+    let _lock = crate::lock_test_env();
+    let (_tmp, config_dir) = temp_config_dir();
+    let _guard = EnvGuard::set("SC_CONFIG_DIR", config_dir);
+    let state = TradeStateLock::acquire().unwrap();
+    upsert_confirmation(&state, sample_confirmation("older"), 1_000).unwrap();
+    let old = inspect_confirmation_store(&state).unwrap().unwrap();
+    let newer = sample_confirmation("newer");
+    upsert_confirmation(&state, newer.clone(), 1_000).unwrap();
+    let before = fs::read(confirmation_file_path().unwrap()).unwrap();
+    drop(state);
+    let error = super::super::reset::execute(&reset_args(old["attempt"].as_str())).unwrap_err();
+    assert_eq!(
+        crate::machine::classify_error(&error).code,
+        "trade_reset_stale"
+    );
+    assert_eq!(fs::read(confirmation_file_path().unwrap()).unwrap(), before);
+    assert!(load_confirmation(&newer.confirmation_id).unwrap().is_some());
+}
+
+#[test]
+fn reset_clears_each_saved_state_without_reusing_confirmation() {
+    let _lock = crate::lock_test_env();
+    let (_tmp, config_dir) = temp_config_dir();
+    let _guard = EnvGuard::set("SC_CONFIG_DIR", config_dir);
+    for status in [
+        SubmissionState::Ready {},
+        SubmissionState::InFlight {},
+        SubmissionState::Retryable {},
+        SubmissionState::Submitted {
+            order_id: "order-1".into(),
+            is_marketable: None,
+        },
+    ] {
+        let mut confirmation = sample_confirmation("reset");
+        confirmation.submission.state = status;
+        {
+            let state = TradeStateLock::acquire().unwrap();
+            upsert_confirmation(&state, confirmation.clone(), 10_000).unwrap();
+        }
+        let path = confirmation_file_path().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let inspection = super::super::reset::execute(&reset_args(None)).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "inspection never changes the record"
+        );
+        assert_eq!(inspection["record"]["scope"]["portfolio_id"], "p1");
+        let reference = inspection["record"]["attempt"].as_str().unwrap();
+        let cleared = super::super::reset::execute(&reset_args(Some(reference))).unwrap();
+        assert_eq!(cleared["reset"], true);
+        assert!(
+            load_confirmation(&confirmation.confirmation_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(path.parent().unwrap().join("trade_state.lock").exists());
+        let state = TradeStateLock::acquire().unwrap();
+        ensure_preview_allowed(&state).unwrap();
+    }
+}
+
+#[test]
+fn reset_reference_changes_after_a_retry_of_the_same_confirmation() {
+    let _lock = crate::lock_test_env();
+    let (_tmp, config_dir) = temp_config_dir();
+    let _guard = EnvGuard::set("SC_CONFIG_DIR", config_dir);
+    let mut confirmation = sample_confirmation("retry-reset");
+    confirmation.submission.state = SubmissionState::Retryable {};
+    let state = TradeStateLock::acquire().unwrap();
+    upsert_confirmation(&state, confirmation.clone(), 1_000).unwrap();
+    let old = inspect_confirmation_store(&state).unwrap().unwrap();
+    record_submission_state(
+        &state,
+        &confirmation.confirmation_id,
+        SubmissionState::InFlight {},
+    )
+    .unwrap();
+    record_submission_state(
+        &state,
+        &confirmation.confirmation_id,
+        SubmissionState::Retryable {},
+    )
+    .unwrap();
+    let current = fs::read(confirmation_file_path().unwrap()).unwrap();
+    drop(state);
+    let error = super::super::reset::execute(&reset_args(old["attempt"].as_str())).unwrap_err();
+    assert_eq!(
+        crate::machine::classify_error(&error).code,
+        "trade_reset_stale"
+    );
+    assert_eq!(
+        fs::read(confirmation_file_path().unwrap()).unwrap(),
+        current
+    );
+}
+
+#[test]
+fn reset_handles_damaged_and_missing_records_without_trusting_scope() {
+    let _lock = crate::lock_test_env();
+    let (_tmp, config_dir) = temp_config_dir();
+    let _guard = EnvGuard::set("SC_CONFIG_DIR", config_dir);
+    let path = confirmation_file_path().unwrap();
+    fs::write(&path, b"{\"portfolio_id\":\"untrusted\"").unwrap();
+    let inspected = super::super::reset::execute(&reset_args(None)).unwrap();
+    assert_eq!(inspected["record"]["state"], "damaged");
+    assert!(inspected["record"]["scope"].is_null());
+    super::super::reset::execute(&reset_args(inspected["record"]["attempt"].as_str())).unwrap();
+    let absent = super::super::reset::execute(&reset_args(Some("old-reference"))).unwrap();
+    assert_eq!(absent["status"], "no_local_state");
+}
+
+#[test]
+fn reset_does_not_queue_behind_active_submission_or_remove_unreadable_state() {
+    let _lock = crate::lock_test_env();
+    let (_tmp, config_dir) = temp_config_dir();
+    let _guard = EnvGuard::set("SC_CONFIG_DIR", config_dir);
+    let state = TradeStateLock::for_submission().unwrap();
+    let error = super::super::reset::execute(&reset_args(Some("any"))).unwrap_err();
+    assert_eq!(
+        crate::machine::classify_error(&error).code,
+        "trade_reset_busy"
+    );
+    drop(state);
+    let path = confirmation_file_path().unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(super::super::reset::execute(&reset_args(Some("any"))).is_err());
+    assert!(path.is_dir());
+}
+
+#[test]
+fn legacy_submission_defaults_generation_and_exhaustion_cannot_dispatch() {
+    let _lock = crate::lock_test_env();
+    let (_tmp, config_dir) = temp_config_dir();
+    let _guard = EnvGuard::set("SC_CONFIG_DIR", config_dir);
+    let mut confirmation = sample_confirmation("legacy");
+    let mut raw = serde_json::to_value(&confirmation).unwrap();
+    raw["submission"]
+        .as_object_mut()
+        .unwrap()
+        .remove("generation");
+    let legacy: TradeConfirmation = serde_json::from_value(raw).unwrap();
+    assert_eq!(legacy.submission.generation, 0);
+    confirmation.submission.generation = u64::MAX;
+    let state = TradeStateLock::acquire().unwrap();
+    upsert_confirmation(&state, confirmation.clone(), 1_000).unwrap();
+    let before = fs::read(confirmation_file_path().unwrap()).unwrap();
+    assert!(
+        record_submission_state(
+            &state,
+            &confirmation.confirmation_id,
+            SubmissionState::InFlight {}
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(confirmation_file_path().unwrap()).unwrap(), before);
+}
+
 #[test]
 fn upsert_and_load_confirmation_round_trip() {
     let _lock = crate::lock_test_env();

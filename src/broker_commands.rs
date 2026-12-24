@@ -438,6 +438,12 @@ pub(crate) fn run_broker_command_human(
                     Ok(HumanBrokerOutput::Text(render_trade_cancel_text(&payload)))
                 }
             }
+            BrokerTradeCommand::Reset(args) => {
+                let payload = crate::broker::trade::reset::execute(&args)?;
+                Ok(HumanBrokerOutput::Text(
+                    crate::broker::trade::reset::render(&payload),
+                ))
+            }
         },
     }
 }
@@ -619,6 +625,7 @@ pub(crate) fn run_broker_command_machine(
             BrokerTradeCommand::Cancel(cancel_args) => {
                 execute_broker_trade_cancel(cancel_args, config, session_manager)
             }
+            BrokerTradeCommand::Reset(args) => crate::broker::trade::reset::execute(&args),
         },
     }
 }
